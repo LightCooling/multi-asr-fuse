@@ -1,0 +1,23 @@
+{
+  "audio_file": "data/synthetic_legacy_b.ogg",
+  "normalized_wav": "output/service_inference/normalized_audio/data__synthetic_legacy_b.ogg.wav",
+  "audio_duration_sec": 42.0,
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Контекст:\nФайл: data/synthetic_legacy_b.ogg\nЯзык аудио: ru.\nГипотезы ASR:\n\n## gemma4\n**Сырая транскрипция:**\nНужно сравнить два варианта конфигурации и выбрать более стабильный.\n\n## voxtral\n**Сырая транскрипция:**\nСледует сравнить две настройки и оставить более надежную.\n\n## whisper\n**Сырая транскрипция:**\nПроверяем две конфигурации и выбираем стабильную."
+      }
+    ]
+  },
+  "response": {
+    "raw_response": {
+      "message": {
+        "role": "assistant",
+        "content": "<final_transcript>\nНужно сравнить две конфигурации и выбрать более стабильную.\n</final_transcript>"
+      },
+      "done": true,
+      "done_reason": "stop"
+    }
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "audio_file": "data/synthetic_legacy_a.ogg",
+  "normalized_wav": "output/service_inference/normalized_audio/data__synthetic_legacy_a.ogg.wav",
+  "audio_duration_sec": 83.24,
+  "fuse_max_output_tokens": 16384,
+  "ollama": {
+    "base_url": "http://127.0.0.1:11434",
+    "model": "gemma4:26b",
+    "request_timeout_sec": 120.0,
+    "ready_timeout_sec": 180.0,
+    "retry_count": 3,
+    "retry_delay_sec": 5.0
+  },
+  "request": {
+    "messages": [
+      {
+        "role": "system",
+        "content": "Ты объединяешь ASR-гипотезы и возвращаешь только итоговую расшифровку."
+      },
+      {
+        "role": "user",
+        "content": "Контекст:\nФайл: data/synthetic_legacy_a.ogg\nЯзык аудио: ru.\nГипотезы ASR:\n\n## gemma4\n**Сырая транскрипция:**\nСегодня нужно проверить очередь обработки и убедиться что итоговый текст записывается один раз.\n\n## voxtral\n**Сырая транскрипция:**\nНужно проверить очередь задач и убедиться, что финальный текст не дублируется.\n\n## whisper\n**Сырая транскрипция:**\nКоманда проверяет очередь обработки и запись итоговой расшифровки без дублей."
+      }
+    ],
+    "options": {
+      "num_predict": 16384
+    }
+  },
+  "response": {
+    "raw_response": {
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "thinking": "Синтетический пример для проверки legacy replay."
+      },
+      "done": true,
+      "done_reason": "stop",
+      "eval_count": 120,
+      "prompt_eval_count": 800
+    }
+  }
+}

@@ -1,0 +1,22 @@
+[Unit]
+Description=multi-asr-fuse audio journal worker for %i
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/multi-asr-fuse/worker.env
+
+[Service]
+Type=simple
+# Run as the repo-owning user, e.g. multi-asr-fuse-worker@mango.service.
+User=%i
+Group=%i
+EnvironmentFile=/etc/multi-asr-fuse/worker.env
+ExecStart=/usr/bin/env bash -c 'set -euo pipefail; cd "$ASR_FUSE_ROOT"; exec "$ASR_FUSE_ROOT/.venv/bin/python" "$ASR_FUSE_ROOT/scripts/service_worker.py"'
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=45
+KillSignal=SIGINT
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+{
+  "audio_file": "data/synthetic_legacy_c.ogg",
+  "normalized_wav": "output/service_inference/normalized_audio/data__synthetic_legacy_c.ogg.wav",
+  "audio_duration_sec": 27.5,
+  "request": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Контекст:\nФайл: data/synthetic_legacy_c.ogg\nЯзык аудио: ru.\nГипотезы ASR:\n\n## gemma4\n**Сырая транскрипция:**\nПосле короткой проверки нужно сохранить отчет и перейти к следующей задаче.\n\n## voxtral\n**Сырая транскрипция:**\nПосле проверки надо записать отчет и начать следующую задачу.\n\n## whisper\n**Сырая транскрипция:**\nНужно сохранить отчет после проверки и двигаться дальше."
+      }
+    ]
+  },
+  "response": {
+    "raw_response": {
+      "message": {
+        "role": "assistant",
+        "content": "<think>Сначала сравню варианты ASR, затем выберу общий смысл.</think>\nПосле короткой проверки нужно сохранить отчет и перейти к следующей задаче.",
+        "thinking": "Модель рассуждает о синтетическом примере, но не возвращает требуемый финальный блок."
+      },
+      "done": true,
+      "done_reason": "stop"
+    }
+  }
+}

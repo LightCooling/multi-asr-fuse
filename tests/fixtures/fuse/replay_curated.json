@@ -1,0 +1,38 @@
+{
+  "audio_file": "data/synthetic_replay.ogg",
+  "normalized_wav": "output/fuse_replay/normalized_audio/data__synthetic_replay.ogg.wav",
+  "audio_duration_sec": 18.4,
+  "language": "ru",
+  "keywords": [
+    "синтетический пример",
+    "планирование"
+  ],
+  "ollama": {
+    "base_url": "http://127.0.0.1:11434",
+    "model": "gemma4:26b",
+    "request_timeout_sec": 120.0,
+    "ready_timeout_sec": 180.0,
+    "retry_count": 3,
+    "retry_delay_sec": 5.0
+  },
+  "transcript_rows": [
+    {
+      "model_key": "whisper",
+      "status": "ok",
+      "raw_text": "Сегодня команда проверяет новый пайплайн транскрибации на коротком синтетическом примере.",
+      "normalized_text": "Сегодня команда проверяет новый пайплайн транскрибации на коротком синтетическом примере."
+    },
+    {
+      "model_key": "voxtral",
+      "status": "ok",
+      "raw_text": "Команда сегодня проверяет новый пайплайн расшифровки на небольшом искусственном примере.",
+      "normalized_text": "Команда сегодня проверяет новый пайплайн расшифровки на небольшом искусственном примере."
+    },
+    {
+      "model_key": "gemma4",
+      "status": "ok",
+      "raw_text": "Нужно проверить пайплайн транскрипции на синтетическом аудио и сохранить итоговый текст.",
+      "normalized_text": "Нужно проверить пайплайн транскрипции на синтетическом аудио и сохранить итоговый текст."
+    }
+  ]
+}

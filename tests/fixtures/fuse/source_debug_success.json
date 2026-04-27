@@ -1,0 +1,47 @@
+{
+  "artifact_kind": "fuse_debug",
+  "artifact_version": 2,
+  "audio_file": "data/synthetic_source_success.ogg",
+  "normalized_wav": "output/service_inference/normalized_audio/data__synthetic_source_success.ogg.wav",
+  "audio_duration_sec": 24.0,
+  "client_config": {
+    "base_url": "http://127.0.0.1:11434",
+    "model": "gemma4:26b",
+    "base_request_timeout_sec": 120.0,
+    "ready_timeout_sec": 180.0,
+    "retry_count": 3,
+    "retry_delay_sec": 5.0
+  },
+  "attempts": [
+    {
+      "request_timeout_sec": 120.0,
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Ты собираешь итоговую расшифровку."
+          },
+          {
+            "role": "user",
+            "content": "Контекст:\nФайл: data/synthetic_source_success.ogg\nЯзык аудио: ru.\nГипотезы ASR:\n\n## gemma4\n**Сырая транскрипция:**\nСинтетический успешный пример сохраняет два коротких абзаца.\n\n## voxtral\n**Сырая транскрипция:**\nУспешный пример должен остаться чистым baseline кейсом.\n\n## whisper\n**Сырая транскрипция:**\nПроверяем успешный baseline replay без повторной попытки."
+          }
+        ],
+        "options": {
+          "num_predict": 16384
+        }
+      }
+    }
+  ],
+  "final": {
+    "status": "ok",
+    "prompt_variant": "baseline_final_block",
+    "retry_reason": "",
+    "extraction_source": "content_final_block",
+    "classification_reason": "success",
+    "response_shape": "content_final_block",
+    "semantic_attempts": 1,
+    "transport_attempts": 1,
+    "done_reason": "stop",
+    "stream_abort_reason": ""
+  }
+}

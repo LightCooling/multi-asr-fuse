@@ -1,0 +1,56 @@
+data/
+cache/
+output/
+notes/
+*.sqlite3
+*.sqlite3-*
+*.log
+*.env
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[codz]
+*$py.class
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Test cache
+.pytest_cache/
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+# pyenv
+.python-version
+
+# UV
+uv.lock
+
+# Virtual environments
+.venv
+.venv*/
+
+# Visual Studio Code
+.vscode/
+
+# Coding agents
+.claude/
+.codex

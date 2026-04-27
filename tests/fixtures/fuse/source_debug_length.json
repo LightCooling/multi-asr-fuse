@@ -1,0 +1,47 @@
+{
+  "artifact_kind": "fuse_debug",
+  "artifact_version": 2,
+  "audio_file": "data/synthetic_source_length.ogg",
+  "normalized_wav": "output/service_inference/normalized_audio/data__synthetic_source_length.ogg.wav",
+  "audio_duration_sec": 31.0,
+  "client_config": {
+    "base_url": "http://127.0.0.1:11434",
+    "model": "gemma4:26b",
+    "base_request_timeout_sec": 120.0,
+    "ready_timeout_sec": 180.0,
+    "retry_count": 3,
+    "retry_delay_sec": 5.0
+  },
+  "attempts": [
+    {
+      "request_timeout_sec": 120.0,
+      "request": {
+        "messages": [
+          {
+            "role": "system",
+            "content": "Ты собираешь итоговую расшифровку."
+          },
+          {
+            "role": "user",
+            "content": "Контекст:\nФайл: data/synthetic_source_length.ogg\nЯзык аудио: ru.\nГипотезы ASR:\n\n## gemma4\n**Сырая транскрипция:**\nСинтетическая запись говорит о проверке транспортной ошибки.\n\n## voxtral\n**Сырая транскрипция:**\nНужно проверить поведение replay после обрыва генерации.\n\n## whisper\n**Сырая транскрипция:**\nПроверяем восстановление replay после ошибки длины."
+          }
+        ],
+        "options": {
+          "num_predict": 16384
+        }
+      }
+    }
+  ],
+  "final": {
+    "status": "error",
+    "prompt_variant": "baseline_final_block",
+    "retry_reason": "hard_ceiling_exhausted",
+    "extraction_source": "",
+    "classification_reason": "hard_ceiling_exhausted",
+    "response_shape": "thinking_only",
+    "semantic_attempts": 2,
+    "transport_attempts": 1,
+    "done_reason": "length",
+    "stream_abort_reason": ""
+  }
+}

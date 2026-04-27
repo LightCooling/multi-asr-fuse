@@ -1,0 +1,206 @@
+# multi-asr-fuse
+
+`multi-asr-fuse` is a local transcription pipeline for comparing several speech-to-text backends and fusing their outputs into one cleaned transcript. It is built for private audio-journal style recordings, but the pieces are generic: benchmark ASR models, run an on-demand local worker, store raw artifacts, and write Markdown notes.
+
+## What It Does
+
+- Benchmarks multiple local ASR candidates on audio under `data/`.
+- Runs service-style inference with one normalized audio artifact reused across backends.
+- Uses a model sweep: load one backend, process the pending batch, unload it, then move on.
+- Runs mandatory transcript fusion through a native Ollama model when service mode is used.
+- Writes daily Markdown notes with a local 05:00 day boundary.
+- Keeps raw ASR results, fused results, summaries, replay fixtures, and judge outputs under `output/`.
+
+The default service ASR set is:
+
+- `whisper` -> `openai/whisper-large-v3-turbo` through native `transformers`
+- `voxtral` -> `mistralai/Voxtral-Mini-3B-2507` through native `transformers`
+- `qwen3_asr` -> `Qwen/Qwen3-ASR-1.7B` through an isolated `qwen-asr` worker
+- `gemma4` -> `google/gemma-4-E4B-it` as a chunked 30-second multimodal baseline
+
+## Repository Layout
+
+- `scripts/benchmark_stt.py` - vLLM benchmark runner
+- `scripts/service_inference.py` - service-style in-process ASR sweep plus optional fuse
+- `scripts/service_worker.py` - inbox watcher, SQLite queue, mandatory fuse, Markdown note writer
+- `scripts/fuse_pipeline.py` - native Ollama fusion engine and debug artifact writer
+- `scripts/fuse_replay.py` - replay saved fuse fixtures without rerunning ASR
+- `scripts/service_judge.py` - optional offline judge for ASR usefulness and cost review
+- `deploy/systemd/` - user and system service examples
+- `docs/` - service design, optimization notes, roadmap, and model candidate notes
+- `tests/` - regression coverage
+
+`data/`, `output/`, local virtualenvs, and generated notes are intentionally ignored.
+
+## Setup
+
+Create the main environment with `uv`:
+
+```bash
+uv venv --python 3.12
+source .venv/bin/activate
+uv sync
+```
+
+For vLLM benchmark runs, install a CUDA wheel that matches your host. On CUDA 13 hosts, prefer the explicit CUDA 13 vLLM index:
+
+```bash
+uv pip install -U "vllm[audio]" \
+  --torch-backend=cu130 \
+  --extra-index-url https://wheels.vllm.ai/nightly/cu130
+uv pip install "mistral-common[audio]" websockets soxr librosa soundfile
+```
+
+For the service path, the main environment needs a compatible PyTorch build, `transformers`, `mistral-common[audio]`, and `watchdog`. `Qwen3-ASR` is isolated because the current `qwen-asr` package pins a different `transformers` version:
+
+```bash
+uv venv .venv-qwen --python 3.12
+uv pip install --python .venv-qwen/bin/python -U qwen-asr
+export ASR_FUSE_QWEN_PYTHON="$PWD/.venv-qwen/bin/python"
+```
+
+Ollama is treated as an external already-running service for fusion and judge steps.
+
+## Benchmark Mode
+
+Dry-run the benchmark plan:
+
+```bash
+uv run python scripts/benchmark_stt.py --dry-run
+```
+
+Run the default managed vLLM models over audio in `data/`:
+
+```bash
+uv run python scripts/benchmark_stt.py
+```
+
+Run a subset:
+
+```bash
+uv run python scripts/benchmark_stt.py --models whisper voxtral
+```
+
+`VibeVoice-ASR` is wired as an optional external plugin-backed endpoint, not as a managed `vllm serve` process:
+
+```bash
+export ASR_FUSE_VIBEVOICE_BASE_URL=http://127.0.0.1:8006/v1
+uv run python scripts/benchmark_stt.py --models vibevoice
+```
+
+## Service Inference
+
+Run one service-style sweep over files in `data/` without fusion:
+
+```bash
+.venv/bin/python scripts/service_inference.py --models whisper voxtral gemma4
+```
+
+Run the same path with mandatory native Ollama fusion:
+
+```bash
+export ASR_FUSE_OLLAMA_BASE_URL=http://127.0.0.1:11434
+export ASR_FUSE_OLLAMA_MODEL=gemma4:26b
+.venv/bin/python scripts/service_inference.py --require-fuse
+```
+
+Gemma 4 chunk inference batches 30-second chunks by default:
+
+```bash
+.venv/bin/python scripts/service_inference.py \
+  --models gemma4 \
+  --gemma-chunk-batch-size 4
+```
+
+Set `--gemma-chunk-batch-size 1` to preserve the old sequential behavior. If `--gemma-prompt-append-transcripts` is enabled, Gemma stays sequential because each chunk prompt depends on previous chunk output.
+
+## Worker Mode
+
+Run once over an inbox and exit:
+
+```bash
+.venv/bin/python scripts/service_worker.py \
+  --inbox-dir /path/to/inbox \
+  --notes-dir /path/to/notes/audio-journal \
+  --once
+```
+
+Run continuously with filesystem watching:
+
+```bash
+.venv/bin/python scripts/service_worker.py \
+  --inbox-dir /path/to/inbox \
+  --notes-dir /path/to/notes/audio-journal
+```
+
+The worker waits for files to settle before enqueueing. Defaults are conservative for live Syncthing writes:
+
+- `ASR_FUSE_STABILITY_WINDOW_SECONDS=120`
+- `ASR_FUSE_MIN_FILE_AGE_SECONDS=300`
+
+If the same source path changes after a partial file was processed, the older job is marked `superseded` and the note block for that source path is replaced by the latest completed transcript.
+
+## systemd
+
+User service:
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.config/multi-asr-fuse
+cp deploy/systemd/multi-asr-fuse-worker.service ~/.config/systemd/user/
+cp deploy/systemd/multi-asr-fuse-worker.env.example ~/.config/multi-asr-fuse/worker.env
+$EDITOR ~/.config/multi-asr-fuse/worker.env
+systemctl --user daemon-reload
+systemctl --user enable --now multi-asr-fuse-worker.service
+journalctl --user -u multi-asr-fuse-worker.service -f
+```
+
+System service for a specific user:
+
+```bash
+sudo mkdir -p /etc/multi-asr-fuse
+sudo cp deploy/systemd/multi-asr-fuse-worker.env.example /etc/multi-asr-fuse/worker.env
+sudoedit /etc/multi-asr-fuse/worker.env
+sudo cp 'deploy/systemd/multi-asr-fuse-worker@.service' /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now "multi-asr-fuse-worker@$USER.service"
+journalctl -u "multi-asr-fuse-worker@$USER.service" -f
+```
+
+## Outputs
+
+- `output/raw_results.jsonl`, `review_table.csv`, `summary.md` - benchmark artifacts
+- `output/service_inference/` - normalized audio, model runs, raw ASR, fused transcripts, fuse debug
+- `output/service_worker/` - SQLite queue, per-batch artifacts, per-job artifacts
+- `output/service_judge/` - judge rows, flattened tables, `model_scores.csv`, `model_decisions.md`
+- `output/fuse_replay/` - replay-only fusion audits
+
+## Judge And Replay
+
+Replay saved fuse fixtures:
+
+```bash
+.venv/bin/python scripts/fuse_replay.py \
+  --input tests/fixtures/fuse/replay_curated.json \
+  --output-dir output/fuse_replay/example \
+  --fuse-debug
+```
+
+Run the optional judge over service artifacts:
+
+```bash
+.venv/bin/python scripts/service_judge.py \
+  --input-dir output/service_inference \
+  --ollama-model gemma4:26b
+```
+
+The judge is an offline review aid. It writes aggregate model usefulness and timing hints, but it does not change the default model set automatically.
+
+## Tests
+
+```bash
+uv run --group dev pytest -q
+```
+
+## License
+
+MIT. See `LICENSE`.

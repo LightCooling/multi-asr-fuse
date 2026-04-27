@@ -1,0 +1,22 @@
+# Roadmap
+
+## Near Term
+
+- Validate Gemma chunk batching on real service runs.
+- Run offline judge reports over recent service artifacts.
+- Decide which ASR backends are worth keeping in the default service set.
+- Keep synthetic fixtures and public docs clean as the repository evolves.
+
+## Later
+
+- Add optional human-review scoring columns if manual comparison becomes repetitive.
+- Add WER/CER once reference transcripts exist.
+- Evaluate backend-level batching beyond Gemma chunks.
+- Revisit VibeVoice if its plugin-backed deployment becomes simple enough to document.
+- Consider additional ASR candidates only when they have a clear local inference story and multilingual coverage.
+
+## Non-Goals
+
+- Keep several ASR models resident in VRAM.
+- Put raw private recordings or generated transcripts in git.
+- Collapse the service runtime into the benchmark runtime.

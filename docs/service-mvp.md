@@ -1,0 +1,35 @@
+# Service MVP
+
+The service turns a local audio inbox into fused Markdown transcripts.
+
+## Flow
+
+1. A phone records audio.
+2. Syncthing copies raw audio into a host inbox.
+3. `scripts/service_worker.py` watches the inbox and records queue state in SQLite.
+4. `scripts/service_inference.py` normalizes audio once and runs the selected ASR backends.
+5. `scripts/fuse_pipeline.py` asks Ollama to produce one `<final_transcript>...</final_transcript>` block.
+6. The worker writes or replaces one entry in a daily Markdown note.
+
+## Boundaries
+
+- Raw audio stays in the inbox/output domain.
+- Notes are a separate Markdown/Obsidian-compatible domain.
+- The repo does not manage Ollama; it expects an existing local Ollama service.
+- ASR models run on demand and are unloaded after each backend pass.
+
+## Note Output
+
+- Notes are grouped by local day with a `05:00` boundary.
+- Each source path maps to one note block.
+- If a file grows after an earlier partial sync was processed, the newer job supersedes the older one and replaces the note block.
+- The MVP note body is transcript-only; summaries and action items remain out of scope.
+
+## Fusion Contract
+
+The default fusion prompt asks Ollama to choose the most plausible transcript, correct punctuation and semantics, and return exactly one final transcript block. Parser/debug behavior is intentionally strict:
+
+- text in `message.content` is authoritative;
+- `message.thinking` is diagnostic only;
+- untagged reasoning leaks are format violations;
+- replay artifacts capture prompt variants, retry reasons, stream-abort metadata, token caps, and response channels.
