@@ -14,15 +14,15 @@
 The default service ASR set is:
 
 - `whisper` -> `openai/whisper-large-v3-turbo` through native `transformers`
-- `voxtral` -> `mistralai/Voxtral-Mini-3B-2507` through native `transformers`
+- `gigaam` -> pinned `large_ctc` revision of `ai-sage/GigaAM-Multilingual`, in reviewed 20-second batches
+- `parakeet` -> `nvidia/parakeet-tdt-0.6b-v3`, in bounded four-minute chunks
 - `qwen3_asr` -> `Qwen/Qwen3-ASR-1.7B-hf` through native `transformers`
-- `gemma4` -> `google/gemma-4-E4B-it` as a chunked 30-second multimodal baseline
 
 Additional service backends are available for explicit evaluation without increasing the
 default worker cost:
 
-- `gigaam` -> pinned `large_ctc` revision of `ai-sage/GigaAM-Multilingual`, in reviewed 20-second batches
-- `parakeet` -> `nvidia/parakeet-tdt-0.6b-v3`, in bounded four-minute chunks
+- `voxtral` -> `mistralai/Voxtral-Mini-3B-2507` through native `transformers`
+- `gemma4` -> `google/gemma-4-E4B-it` as a chunked 30-second multimodal baseline
 - `nemotron` -> `nvidia/nemotron-3.5-asr-streaming-0.6b`, using its offline full-length API
 - `vibevoice` -> `microsoft/VibeVoice-ASR-HF`, preserving diarization and timestamp output
 
@@ -123,8 +123,10 @@ API response, raw transcript, normalized transcript, latency, generation ID, usa
 Run one service-style sweep over files in `data/` without fusion:
 
 ```bash
-.venv/bin/python scripts/service_inference.py --models whisper voxtral qwen3_asr gemma4
+.venv/bin/python scripts/service_inference.py --models whisper gigaam parakeet qwen3_asr
 ```
+
+This is also the default model set when `--models` and `ASR_FUSE_MODELS` are omitted.
 
 Run the same path with mandatory native Ollama fusion:
 
@@ -154,11 +156,11 @@ Qwen3-ASR also supports bounded native batch inference. Its default remains cons
 
 Raise the value only after checking VRAM use on representative recording lengths. Values at or below zero put the full pending sweep into one generation batch.
 
-Run the new evaluation set explicitly:
+Run the remaining candidate backends explicitly:
 
 ```bash
 .venv/bin/python scripts/service_inference.py \
-  --models gigaam parakeet nemotron vibevoice
+  --models voxtral gemma4 nemotron vibevoice
 ```
 
 GigaAM is intentionally locked to reviewed `large_ctc` commit

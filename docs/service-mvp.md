@@ -27,7 +27,12 @@ The service turns a local audio inbox into fused Markdown transcripts.
 
 ## Fusion Contract
 
-The default fusion prompt asks Ollama to choose the most plausible transcript, correct punctuation and semantics, and return exactly one final transcript block. Parser/debug behavior is intentionally strict:
+The default English fusion prompt treats Ollama as a conservative transcript editor. Its primary
+job is to restore spelling, capitalization, punctuation, and paragraph boundaries without
+paraphrasing or correcting facts. It applies source-specific reliability profiles only for the ASR
+models present in the request, resolves lexical and semantic conflicts from cross-model consensus,
+and forbids entity spellings inferred from world knowledge. Ollama must return exactly one final
+transcript block. Parser/debug behavior is intentionally strict:
 
 - text in `message.content` is authoritative;
 - `message.thinking` is diagnostic only;

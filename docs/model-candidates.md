@@ -3,19 +3,19 @@
 ## Default Service Backends
 
 - `openai/whisper-large-v3-turbo` - strong baseline through native `transformers`.
-- `mistralai/Voxtral-Mini-3B-2507` - multilingual ASR candidate through native `transformers`.
-- `Qwen/Qwen3-ASR-1.7B-hf` - multilingual ASR candidate through native `transformers`; supports batched inference, language detection, and Russian.
-- `google/gemma-4-E4B-it` - multimodal baseline, not speech-specialized, kept as 30-second chunked ASR plus Ollama fusion model family.
-
-## Active Evaluation Backends
-
 - `ai-sage/GigaAM-Multilingual` - integrated through the 600M `large_ctc` revision with local 20-second batching. This is the only backend using `trust_remote_code=True`, so both the Git commit and reviewed source hash are enforced before execution. The service never calls the remote long-form/Pyannote route; details are recorded in the [remote-code review](gigaam-remote-code-review.md).
-- `nvidia/nemotron-3.5-asr-streaming-0.6b` - integrated through native Transformers with language conditioning or automatic language tags. The first evaluation path uses the official offline API; native streaming remains a follow-up experiment.
 - `nvidia/parakeet-tdt-0.6b-v3` - integrated through native Transformers with automatic language detection. Service input is bounded to four-minute chunks for predictable 24 GB operation.
+- `Qwen/Qwen3-ASR-1.7B-hf` - multilingual ASR candidate through native `transformers`; supports batched inference, language detection, and Russian.
+
+## Opt-in Service Backends
+
+- `mistralai/Voxtral-Mini-3B-2507` - multilingual ASR candidate through native `transformers`.
+- `google/gemma-4-E4B-it` - multimodal baseline, not speech-specialized, kept as 30-second chunked ASR plus Ollama fusion model family.
+- `nvidia/nemotron-3.5-asr-streaming-0.6b` - integrated through native Transformers with language conditioning or automatic language tags. The first evaluation path uses the official offline API; native streaming remains a follow-up experiment.
 - `microsoft/VibeVoice-ASR-HF` - integrated through native Transformers. It keeps the structured diarization/timestamp result as raw text and supplies transcription-only text to fusion. A smaller acoustic-tokenizer chunk reduces peak VRAM on 24 GB cards.
 
-All four passed local short- and long-form smoke tests. They remain opt-in until offline judge
-results establish whether their transcript contribution justifies load and inference cost.
+All integrated backends passed local short- and long-form smoke tests. The opt-in set remains
+available for offline judge comparisons without increasing the default worker cost.
 
 ## Benchmark-Only Or Optional
 

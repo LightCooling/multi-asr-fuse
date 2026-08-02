@@ -182,7 +182,8 @@ def test_replay_cli_applies_generation_and_prompt_overrides(tmp_path, monkeypatc
     assert debug_payload["prompt_config"]["final_only_recovery_append_chars"] == len(
         recovery_append
     )
-    assert debug_payload["attempts"][0]["request"]["messages"][0]["content"] == system_prompt
+    system_content = debug_payload["attempts"][0]["request"]["messages"][0]["content"]
+    assert system_content.startswith(f"{system_prompt}\n\nSOURCE-MODEL PROFILES FOR THIS REQUEST")
     assert debug_payload["attempts"][0]["request"]["options"] == {
         "num_predict": fp.DEFAULT_FUSE_MAX_OUTPUT_TOKENS,
         "temperature": 0.3,

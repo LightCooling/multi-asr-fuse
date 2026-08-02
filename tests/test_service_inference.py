@@ -9,6 +9,10 @@ import pytest
 import service_inference as svc
 
 
+def test_default_service_model_sweep_uses_selected_consensus_backends():
+    assert svc.DEFAULT_MODELS == ("whisper", "gigaam", "parakeet", "qwen3_asr")
+
+
 def make_options(tmp_path: Path) -> svc.ServiceOptions:
     return svc.ServiceOptions(
         output_dir=tmp_path / "output",

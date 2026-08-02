@@ -4,8 +4,9 @@
 
 - Validate Gemma chunk batching on real service runs.
 - Run offline judge reports over recent service artifacts.
-- Compare opt-in GigaAM, Parakeet, Nemotron, and VibeVoice contributions against their runtime cost.
-- Decide which ASR backends are worth keeping in the default service set.
+- Validate the default GigaAM and Parakeet contributions, and compare opt-in Nemotron and VibeVoice
+  against their runtime cost.
+- Revisit which ASR backends belong in the default service set after more offline judge reports.
 - Let the worker admit newly settled audio into the currently active sweep stage, while deferring stages that already ran to the next cycle.
 - Keep synthetic fixtures and public docs clean as the repository evolves.
 

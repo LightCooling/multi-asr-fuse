@@ -21,11 +21,16 @@ from ollama_client import DEFAULT_OLLAMA_BASE_URL
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = ROOT / "output" / "fuse_replay"
 TRANSCRIPT_SECTION_RE = re.compile(
-    r"(?ms)^##\s+([^\n]+)\n\*\*Сырая транскрипция:\*\*\n(.*?)(?=^\s*##\s+|\Z)"
+    r"(?ms)^##\s+([^\n]+)\n\*\*(?:Raw transcript|Сырая транскрипция):\*\*\n"
+    r"(.*?)(?=^\s*##\s+|\Z)"
 )
-FILE_LINE_RE = re.compile(r"(?m)^Файл:\s*(.+?)\s*$")
-LANGUAGE_LINE_RE = re.compile(r"(?m)^Язык аудио:\s*(.+?)\.\s*$")
-KEYWORD_SECTION_RE = re.compile(r"(?ms)^Ключевые слова и контекст:\n(.*?)(?:\nГипотезы ASR:|\Z)")
+FILE_LINE_RE = re.compile(r"(?m)^(?:Audio file|Файл):\s*(.+?)\s*$")
+LANGUAGE_LINE_RE = re.compile(r"(?m)^(?:Audio language|Язык аудио):\s*(.+?)\.\s*$")
+KEYWORD_SECTION_RE = re.compile(
+    r"(?ms)^(?:Keywords and context hints \(not transcript evidence\)|"
+    r"Ключевые слова и контекст):\n(.*?)"
+    r"(?:\nASR HYPOTHESES[^\n]*:|\nГипотезы ASR:|\Z)"
+)
 
 
 @dataclass(frozen=True)
@@ -47,11 +52,13 @@ def parse_transcript_rows_from_user_prompt(content: str) -> list[dict[str, Any]]
         model_key = match.group(1).strip()
         body = match.group(2).strip()
         normalized_text = ""
-        normalized_marker = "\nНормализованный текст:"
-        marker_index = body.find(normalized_marker)
-        if marker_index != -1:
+        for normalized_marker in ("\nNormalized transcript:", "\nНормализованный текст:"):
+            marker_index = body.find(normalized_marker)
+            if marker_index == -1:
+                continue
             normalized_text = body[marker_index + len(normalized_marker) :].strip()
             body = body[:marker_index].strip()
+            break
         rows.append(
             {
                 "audio_file": "",
@@ -347,7 +354,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--system-prompt-file",
         default=None,
-        help="Path to a full system prompt override used for replay fuse runs.",
+        help=(
+            "Path to a base system prompt override used for replay fuse runs. Dynamic profiles "
+            "for the source models in the request are still appended."
+        ),
     )
     parser.add_argument(
         "--recovery-append-file",
