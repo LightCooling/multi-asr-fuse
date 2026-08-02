@@ -33,6 +33,7 @@ Gemma 4 is the first backend with internal batching in the service path. The wor
 
 ## Future Work
 
-- Measure whether true backend-level batching helps `whisper`, `voxtral`, or the isolated Qwen worker.
+- Let the worker pick up newly settled audio during the currently active backend stage, then process any missed earlier stages in the next sweep cycle.
+- Measure whether bounded multi-audio inference batches help `whisper`, `voxtral`, or the isolated Qwen worker, accounting for recording length spread and backend API limits.
 - Compare model usefulness against runtime cost using `scripts/service_judge.py`.
 - Revisit optional acceleration such as FlashAttention only after the current pipeline is stable.

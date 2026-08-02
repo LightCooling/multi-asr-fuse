@@ -64,6 +64,7 @@
 
 - Run more real offline judge reviews and decide whether every ASR backend earns its runtime cost.
 - Revisit VibeVoice only if the plugin-backed vLLM deployment becomes worth documenting as a first-class path.
-- Evaluate backend-level batching for other ASR backends after Gemma chunk batching has been validated.
+- Allow the worker to pick up newly arrived audio at the current sweep stage, with already-passed stages handled in the next cycle.
+- Evaluate bounded multi-audio inference batches for `whisper`, `voxtral`, and `qwen3_asr` when recording lengths and backend APIs make it practical.
 - Add WER/CER scoring once reference transcripts exist.
 - Keep the public README and fixtures synthetic whenever private workflow details change.
