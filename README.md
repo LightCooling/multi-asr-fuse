@@ -21,6 +21,7 @@ The default service ASR set is:
 ## Repository Layout
 
 - `scripts/benchmark_stt.py` - vLLM benchmark runner
+- `scripts/openrouter_transcribe.py` - one-file OpenRouter STT comparison
 - `scripts/service_inference.py` - service-style in-process ASR sweep plus optional fuse
 - `scripts/service_worker.py` - inbox watcher, SQLite queue, mandatory fuse, Markdown note writer
 - `scripts/fuse_pipeline.py` - native Ollama fusion engine and debug artifact writer
@@ -87,6 +88,31 @@ uv run python scripts/benchmark_stt.py --models whisper voxtral
 export ASR_FUSE_VIBEVOICE_BASE_URL=http://127.0.0.1:8006/v1
 uv run python scripts/benchmark_stt.py --models vibevoice
 ```
+
+## OpenRouter One-File Check
+
+This path uploads the selected audio to OpenRouter and its routed provider. Do not use it for
+audio that must remain local/private.
+
+Set an API key and transcribe one file with the default `gpt4o_mini` alias:
+
+```bash
+export ASR_FUSE_OPENROUTER_API_KEY=sk-or-v1-...
+uv run python scripts/openrouter_transcribe.py /path/to/recording.ogg
+```
+
+Compare several online models in one sequential run:
+
+```bash
+uv run python scripts/openrouter_transcribe.py /path/to/recording.ogg \
+  --models whisper_turbo voxtral qwen3_asr gpt4o_mini \
+  --language ru
+```
+
+Full OpenRouter model slugs are accepted in addition to the built-in aliases. Use `--dry-run`
+to validate the file, inferred format, and model IDs without uploading anything. Results go to
+`output/openrouter/raw_results.jsonl` and `output/openrouter/summary.md`; the JSONL keeps the raw
+API response, raw transcript, normalized transcript, latency, generation ID, usage, and cost.
 
 ## Service Inference
 
@@ -169,6 +195,7 @@ journalctl -u "multi-asr-fuse-worker@$USER.service" -f
 ## Outputs
 
 - `output/raw_results.jsonl`, `review_table.csv`, `summary.md` - benchmark artifacts
+- `output/openrouter/` - one-file online STT responses and Markdown comparison
 - `output/service_inference/` - normalized audio, model runs, raw ASR, fused transcripts, fuse debug
 - `output/service_worker/` - SQLite queue, per-batch artifacts, per-job artifacts
 - `output/service_judge/` - judge rows, flattened tables, `model_scores.csv`, `model_decisions.md`
