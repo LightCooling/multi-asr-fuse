@@ -12,8 +12,8 @@
 
 - Add optional human-review scoring columns if manual comparison becomes repetitive.
 - Add WER/CER once reference transcripts exist.
-- Evaluate bounded multi-audio inference batches for `whisper`, `voxtral`, and `qwen3_asr`, subject to recording length spread and `transformers`/worker support.
-- Revisit VibeVoice if its plugin-backed deployment becomes simple enough to document.
+- Evaluate larger bounded multi-audio inference batches for `whisper`, `voxtral`, and `qwen3_asr`, subject to recording length spread and backend support.
+- Revisit VibeVoice through native `transformers` if diarization and long-form timestamps justify its runtime cost.
 - Consider additional ASR candidates only when they have a clear local inference story and multilingual coverage.
 
 ## Non-Goals

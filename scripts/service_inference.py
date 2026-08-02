@@ -9,10 +9,8 @@ import fuse_pipeline
 import json
 import os
 import re
-import shlex
 import subprocess
 import sys
-import tempfile
 import time
 import wave
 from dataclasses import dataclass, field
@@ -95,7 +93,6 @@ class ServiceOptions:
     dtype: str
     device: str
     max_new_tokens: int
-    qwen_python: Path | None
     qwen_max_inference_batch_size: int
     qwen_max_new_tokens: int
     qwen_attn_implementation: str
@@ -160,8 +157,8 @@ SERVICE_MODEL_CONFIGS: dict[str, ServiceModelConfig] = {
     ),
     "qwen3_asr": ServiceModelConfig(
         key="qwen3_asr",
-        model_id="Qwen/Qwen3-ASR-1.7B",
-        backend_kind="qwen_worker",
+        model_id="Qwen/Qwen3-ASR-1.7B-hf",
+        backend_kind="transformers_qwen3_asr",
         mode="full_length",
         max_new_tokens=2048,
     ),
@@ -216,13 +213,6 @@ def path_to_record_string(path: Path) -> str:
         return str(path.relative_to(ROOT))
     except ValueError:
         return str(path)
-
-
-def read_log_tail(log_path: Path, max_lines: int = 40) -> str:
-    if not log_path.exists():
-        return ""
-    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return "\n".join(lines[-max_lines:])
 
 
 def extract_json_candidate(text: str) -> str | None:
@@ -355,27 +345,21 @@ def parse_args() -> argparse.Namespace:
         help="Override generation length for all backends when > 0.",
     )
     parser.add_argument(
-        "--qwen-python",
-        type=Path,
-        default=None,
-        help="Python interpreter for the isolated qwen-asr worker.",
-    )
-    parser.add_argument(
         "--qwen-max-inference-batch-size",
         type=int,
         default=1,
-        help="Batch size limit passed to qwen-asr.",
+        help="Maximum Qwen3-ASR audio batch size. Values <= 0 batch the full sweep.",
     )
     parser.add_argument(
         "--qwen-max-new-tokens",
         type=int,
         default=0,
-        help="Override generation length for the isolated qwen-asr worker when > 0.",
+        help="Override native Qwen3-ASR generation length when > 0.",
     )
     parser.add_argument(
         "--qwen-attn-implementation",
         default="",
-        help="Optional attention implementation for qwen-asr, e.g. flash_attention_2.",
+        help="Optional attention implementation for native Qwen3-ASR, e.g. flash_attention_2.",
     )
     parser.add_argument(
         "--force-renormalize",
@@ -458,7 +442,6 @@ def options_from_args(args: argparse.Namespace) -> ServiceOptions:
         dtype=args.dtype,
         device=args.device,
         max_new_tokens=args.max_new_tokens,
-        qwen_python=resolve_qwen_python(args.qwen_python),
         qwen_max_inference_batch_size=args.qwen_max_inference_batch_size,
         qwen_max_new_tokens=args.qwen_max_new_tokens,
         qwen_attn_implementation=args.qwen_attn_implementation,
@@ -611,18 +594,6 @@ def split_waveform_into_chunks(waveform: Any, chunk_seconds: float) -> list[Any]
 def normalize_language(value: str) -> str | None:
     stripped = value.strip()
     return stripped or None
-
-
-def resolve_qwen_python(explicit_path: Path | None) -> Path | None:
-    if explicit_path is not None:
-        return explicit_path
-    env_path = env_value("QWEN_PYTHON")
-    if env_path:
-        return Path(env_path)
-    candidate = ROOT / ".venv-qwen" / "bin" / "python"
-    if candidate.exists():
-        return candidate
-    return None
 
 
 def import_torch_and_transformers() -> tuple[Any, Any]:
@@ -1088,113 +1059,148 @@ class Gemma4Backend(BaseBackend):
         return results
 
 
-class QwenWorkerBackend(BaseBackend):
+class Qwen3ASRBackend(BaseBackend):
     def load(self) -> None:
-        self.qwen_python = self.options.qwen_python
-        if self.qwen_python is None:
+        self.torch, _ = import_torch_and_transformers()
+        try:
+            from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
+        except ImportError as exc:
             raise BackendUnavailableError(
-                "Qwen worker interpreter is not configured. "
-                "Set ASR_FUSE_QWEN_PYTHON or pass --qwen-python."
+                "Native Qwen3-ASR requires transformers>=5.13.0. "
+                "Run `uv sync` to install the project-pinned version."
+            ) from exc
+
+        self.device = resolve_torch_device(self.torch, self.options.device)
+        self.dtype = resolve_torch_dtype(self.torch, self.options.dtype, self.device)
+        self.processor = AutoProcessor.from_pretrained(self.config.model_id)
+        model_kwargs: dict[str, Any] = {
+            "dtype": self.dtype,
+            "low_cpu_mem_usage": True,
+        }
+        if self.options.qwen_attn_implementation:
+            model_kwargs["attn_implementation"] = self.options.qwen_attn_implementation
+        self.model = Qwen3ASRForConditionalGeneration.from_pretrained(
+            self.config.model_id,
+            **model_kwargs,
+        )
+        self.model.to(self.device)
+        self.model.eval()
+
+    def unload(self) -> None:
+        torch_ref = self.torch
+        self.release_attrs("processor", "model", "device", "dtype", "torch")
+        cleanup_torch_runtime(torch_ref)
+
+    @staticmethod
+    def _decoded_list(value: Any, expected_count: int, *, label: str) -> list[Any]:
+        decoded = value if isinstance(value, list) else [value]
+        if len(decoded) != expected_count:
+            raise RuntimeError(
+                f"Qwen3-ASR returned {len(decoded)} {label} result(s) "
+                f"for a batch of {expected_count}."
             )
-        if not self.qwen_python.exists():
-            raise BackendUnavailableError(
-                f"Configured qwen worker python does not exist: {self.qwen_python}"
+        return decoded
+
+    def generate_batch(
+        self,
+        audio_rows: list[NormalizedAudio],
+        language: str | None,
+    ) -> list[BackendResult]:
+        audio_paths = [str(row.normalized_wav) for row in audio_rows]
+        request_kwargs: dict[str, Any] = {}
+        if language:
+            request_kwargs["language"] = [language for _ in audio_paths]
+        inputs = self.processor.apply_transcription_request(
+            audio=audio_paths,
+            **request_kwargs,
+        )
+        inputs = inputs.to(self.device, self.dtype)
+        prompt_tokens = inputs["input_ids"].shape[1]
+        max_new_tokens = (
+            self.options.qwen_max_new_tokens
+            or self.options.max_new_tokens
+            or self.config.max_new_tokens
+        )
+        with self.torch.inference_mode():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
             )
-        self.worker_script = ROOT / "scripts" / "qwen_asr_worker.py"
-        if not self.worker_script.exists():
-            raise BackendUnavailableError(f"Missing qwen worker script: {self.worker_script}")
+        generated_ids = outputs[:, prompt_tokens:]
+        raw_decoded = self._decoded_list(
+            self.processor.decode(generated_ids, return_format="raw"),
+            len(audio_rows),
+            label="raw",
+        )
+        parsed_decoded = self._decoded_list(
+            self.processor.decode(generated_ids, return_format="parsed"),
+            len(audio_rows),
+            label="parsed",
+        )
+        transcription_decoded = self._decoded_list(
+            self.processor.decode(generated_ids, return_format="transcription_only"),
+            len(audio_rows),
+            label="transcription",
+        )
 
-    def run_batch(self, audio_rows: list[NormalizedAudio], language: str | None) -> list[BackendResult]:
-        manifest_rows = [
-            {
-                "audio_file": path_to_record_string(row.source_audio),
-                "normalized_wav": str(row.normalized_wav),
-            }
-            for row in audio_rows
-        ]
-        worker_logs_dir = self.options.output_dir / "worker_logs"
-        worker_logs_dir.mkdir(parents=True, exist_ok=True)
-        log_path = worker_logs_dir / f"{self.config.key}.log"
-
-        with tempfile.TemporaryDirectory(prefix="multi-asr-fuse-qwen-worker-") as temp_dir_name:
-            temp_dir = Path(temp_dir_name)
-            manifest_path = temp_dir / "manifest.json"
-            output_path = temp_dir / "results.json"
-            manifest_path.write_text(
-                json.dumps(manifest_rows, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            cmd = [
-                str(self.qwen_python),
-                str(self.worker_script),
-                "--input-manifest",
-                str(manifest_path),
-                "--output-path",
-                str(output_path),
-                "--model-id",
-                self.config.model_id,
-                "--device",
-                self.options.device,
-                "--dtype",
-                self.options.dtype,
-                "--max-inference-batch-size",
-                str(self.options.qwen_max_inference_batch_size),
-                "--max-new-tokens",
-                str(self.options.qwen_max_new_tokens or self.options.max_new_tokens or self.config.max_new_tokens),
-            ]
-            if language:
-                cmd.extend(["--language", language])
-            if self.options.qwen_attn_implementation:
-                cmd.extend(["--attn-implementation", self.options.qwen_attn_implementation])
-
-            worker_started_at = time.perf_counter()
-            with log_path.open("w", encoding="utf-8") as log_handle:
-                try:
-                    subprocess.run(
-                        cmd,
-                        cwd=str(ROOT),
-                        check=True,
-                        stdout=log_handle,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                    )
-                except subprocess.CalledProcessError as exc:
-                    log_tail = read_log_tail(log_path)
-                    details = f"qwen worker exited with code {exc.returncode}"
-                    if log_tail:
-                        details += f"\n--- log tail ---\n{log_tail}"
-                    raise RuntimeError(details) from exc
-            worker_elapsed_sec = round(time.perf_counter() - worker_started_at, 3)
-
-            if not output_path.exists():
-                raise RuntimeError("Qwen worker did not produce a result manifest.")
-            worker_rows = json.loads(output_path.read_text(encoding="utf-8"))
-
-        rows_by_audio = {row["audio_file"]: row for row in worker_rows}
-        default_row_inference_sec = round(worker_elapsed_sec / len(audio_rows), 3) if audio_rows else 0.0
         results: list[BackendResult] = []
-        for audio_row in audio_rows:
-            audio_file = path_to_record_string(audio_row.source_audio)
-            row = rows_by_audio.get(audio_file)
-            if row is None:
-                results.append(
-                    BackendResult(
-                        status="error",
-                        error="Qwen worker did not return a result for this audio file.",
-                        inference_sec=default_row_inference_sec,
-                    )
-                )
-                continue
+        for raw_value, parsed_value, transcription_value in zip(
+            raw_decoded,
+            parsed_decoded,
+            transcription_decoded,
+            strict=True,
+        ):
+            raw_text = str(raw_value or "").strip()
+            transcription = str(transcription_value or "").strip()
+            if not raw_text:
+                raw_text = transcription
+            detected_language = None
+            if isinstance(parsed_value, dict):
+                detected_language = parsed_value.get("language")
+            if not detected_language:
+                detected_language = language
             results.append(
                 BackendResult(
-                    status=row.get("status", "error"),
-                    raw_text=row.get("raw_text", ""),
-                    normalized_text=row.get("normalized_text", ""),
-                    error=row.get("error", ""),
-                    detected_language=row.get("detected_language"),
-                    inference_sec=float(row.get("inference_sec", default_row_inference_sec)),
+                    status="ok" if transcription else "error",
+                    raw_text=raw_text,
+                    normalized_text=normalize_text(transcription),
+                    error="" if transcription else "Empty transcription result.",
+                    detected_language=str(detected_language) if detected_language else None,
                 )
             )
+        return results
+
+    def run_batch(
+        self,
+        audio_rows: list[NormalizedAudio],
+        language: str | None,
+    ) -> list[BackendResult]:
+        if not audio_rows:
+            return []
+        configured_batch_size = int(self.options.qwen_max_inference_batch_size)
+        batch_size = len(audio_rows) if configured_batch_size <= 0 else configured_batch_size
+        results: list[BackendResult] = []
+        for offset in range(0, len(audio_rows), batch_size):
+            current_rows = audio_rows[offset : offset + batch_size]
+            started_at = time.perf_counter()
+            try:
+                current_results = self.generate_batch(current_rows, language)
+            except Exception as exc:
+                current_results = [
+                    BackendResult(
+                        status="error",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    for _ in current_rows
+                ]
+            elapsed_per_audio = round(
+                (time.perf_counter() - started_at) / len(current_rows),
+                3,
+            )
+            for result in current_results:
+                result.inference_sec = elapsed_per_audio
+            results.extend(current_results)
         return results
 
 
@@ -1206,7 +1212,7 @@ def build_backend(config: ServiceModelConfig, options: ServiceOptions) -> BaseBa
     if config.key == "gemma4":
         return Gemma4Backend(config, options)
     if config.key == "qwen3_asr":
-        return QwenWorkerBackend(config, options)
+        return Qwen3ASRBackend(config, options)
     raise ValueError(f"Unsupported backend config: {config.key}")
 
 
@@ -1621,7 +1627,6 @@ def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: S
     print(f"- gemma_chunk_seconds: {options.gemma_chunk_seconds}")
     print(f"- gemma_chunk_batch_size: {options.gemma_chunk_batch_size}")
     print(f"- gemma_prompt_append_transcripts: {options.gemma_prompt_append_transcripts}")
-    print(f"- qwen_python: {options.qwen_python or 'not configured'}")
     print(f"- qwen_max_inference_batch_size: {options.qwen_max_inference_batch_size}")
     print(
         "- qwen_max_new_tokens: "
@@ -1643,19 +1648,6 @@ def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: S
             f"- model: {model_key} -> {config.model_id} "
             f"[{config.backend_kind}, {config.mode}]"
         )
-        if model_key == "qwen3_asr" and options.qwen_python:
-            worker_script = ROOT / "scripts" / "qwen_asr_worker.py"
-            preview_cmd = [
-                str(options.qwen_python),
-                str(worker_script),
-                "--input-manifest",
-                "<manifest.json>",
-                "--output-path",
-                "<results.json>",
-                "--model-id",
-                config.model_id,
-            ]
-            print(f"  worker: {' '.join(shlex.quote(part) for part in preview_cmd)}")
 
 
 def main() -> int:

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-import qwen_asr_worker as qwen_worker
 import service_inference as svc
 
 
@@ -20,7 +21,6 @@ def make_options(tmp_path: Path) -> svc.ServiceOptions:
         dtype="auto",
         device="auto",
         max_new_tokens=0,
-        qwen_python=None,
         qwen_max_inference_batch_size=1,
         qwen_max_new_tokens=0,
         qwen_attn_implementation="",
@@ -49,12 +49,90 @@ def sample_audio_rows() -> list[svc.NormalizedAudio]:
     ]
 
 
-def test_resolve_qwen_language_aliases():
-    assert qwen_worker.resolve_qwen_language("ru") == "Russian"
-    assert qwen_worker.resolve_qwen_language("RU_ru") == "Russian"
-    assert qwen_worker.resolve_qwen_language("russian") == "Russian"
-    assert qwen_worker.resolve_qwen_language("auto") is None
-    assert qwen_worker.resolve_qwen_language("") is None
+def test_qwen_uses_native_transformers_checkpoint(tmp_path):
+    config = svc.SERVICE_MODEL_CONFIGS["qwen3_asr"]
+
+    assert config.model_id == "Qwen/Qwen3-ASR-1.7B-hf"
+    assert config.backend_kind == "transformers_qwen3_asr"
+    assert isinstance(svc.build_backend(config, make_options(tmp_path)), svc.Qwen3ASRBackend)
+
+
+def test_qwen_native_batching_preserves_raw_and_parsed_text(tmp_path):
+    options = make_options(tmp_path)
+    options = svc.ServiceOptions(
+        **{
+            **options.__dict__,
+            "qwen_max_inference_batch_size": 2,
+        }
+    )
+    backend = svc.Qwen3ASRBackend(svc.SERVICE_MODEL_CONFIGS["qwen3_asr"], options)
+    audio_rows = [
+        svc.NormalizedAudio(Path(f"data/{name}.ogg"), Path(f"normalized/{name}.wav"), 10.0, 0.1)
+        for name in ("a", "b", "c")
+    ]
+    observed_requests: list[tuple[list[str], Any]] = []
+
+    class FakeInputIds:
+        def __init__(self, names: list[str]) -> None:
+            self.names = names
+            self.shape = (len(names), 3)
+
+    class FakeInputs(dict):
+        def to(self, device, dtype):
+            assert device == "cuda:0"
+            assert dtype == "bfloat16"
+            return self
+
+    class FakeOutputs:
+        def __init__(self, names: list[str]) -> None:
+            self.names = names
+
+        def __getitem__(self, key):
+            assert key == (slice(None), slice(3, None))
+            return self.names
+
+    class FakeProcessor:
+        def apply_transcription_request(self, *, audio, language=None):
+            names = [Path(path).stem for path in audio]
+            observed_requests.append((list(audio), language))
+            return FakeInputs(input_ids=FakeInputIds(names))
+
+        def decode(self, names, *, return_format):
+            if return_format == "raw":
+                return [f"language Russian<asr_text> raw {name}" for name in names]
+            if return_format == "parsed":
+                return [
+                    {"language": "Russian", "transcription": f"raw {name}"}
+                    for name in names
+                ]
+            if return_format == "transcription_only":
+                return [f"  raw   {name}  " for name in names]
+            raise AssertionError(return_format)
+
+    class FakeModel:
+        def generate(self, *, input_ids, max_new_tokens, do_sample):
+            assert max_new_tokens == svc.SERVICE_MODEL_CONFIGS["qwen3_asr"].max_new_tokens
+            assert do_sample is False
+            return FakeOutputs(input_ids.names)
+
+    backend.processor = FakeProcessor()
+    backend.model = FakeModel()
+    backend.torch = type("FakeTorch", (), {"inference_mode": staticmethod(nullcontext)})()
+    backend.device = "cuda:0"
+    backend.dtype = "bfloat16"
+
+    results = backend.run_batch(audio_rows, language="ru")
+
+    assert [len(request[0]) for request in observed_requests] == [2, 1]
+    assert [request[1] for request in observed_requests] == [["ru", "ru"], ["ru"]]
+    assert [row.raw_text for row in results] == [
+        "language Russian<asr_text> raw a",
+        "language Russian<asr_text> raw b",
+        "language Russian<asr_text> raw c",
+    ]
+    assert [row.normalized_text for row in results] == ["raw a", "raw b", "raw c"]
+    assert [row.detected_language for row in results] == ["Russian", "Russian", "Russian"]
+    assert all(row.status == "ok" for row in results)
 
 
 def test_run_fuse_stage_unloads_ollama_model_after_success(tmp_path, monkeypatch):

@@ -15,7 +15,7 @@ The default service ASR set is:
 
 - `whisper` -> `openai/whisper-large-v3-turbo` through native `transformers`
 - `voxtral` -> `mistralai/Voxtral-Mini-3B-2507` through native `transformers`
-- `qwen3_asr` -> `Qwen/Qwen3-ASR-1.7B` through an isolated `qwen-asr` worker
+- `qwen3_asr` -> `Qwen/Qwen3-ASR-1.7B-hf` through native `transformers`
 - `gemma4` -> `google/gemma-4-E4B-it` as a chunked 30-second multimodal baseline
 
 ## Repository Layout
@@ -52,13 +52,7 @@ uv pip install -U "vllm[audio]" \
 uv pip install "mistral-common[audio]" websockets soxr librosa soundfile
 ```
 
-For the service path, the main environment needs a compatible PyTorch build, `transformers`, `mistral-common[audio]`, and `watchdog`. `Qwen3-ASR` is isolated because the current `qwen-asr` package pins a different `transformers` version:
-
-```bash
-uv venv .venv-qwen --python 3.12
-uv pip install --python .venv-qwen/bin/python -U qwen-asr
-export ASR_FUSE_QWEN_PYTHON="$PWD/.venv-qwen/bin/python"
-```
+For the service path, the main environment needs a compatible PyTorch build, the tested `transformers==5.14.1`, `mistral-common[audio]`, and `watchdog`. Qwen3-ASR now uses the Transformers-native `-hf` checkpoint in that same environment; no separate Qwen virtualenv is needed.
 
 Ollama is treated as an external already-running service for fusion and judge steps.
 
@@ -119,7 +113,7 @@ API response, raw transcript, normalized transcript, latency, generation ID, usa
 Run one service-style sweep over files in `data/` without fusion:
 
 ```bash
-.venv/bin/python scripts/service_inference.py --models whisper voxtral gemma4
+.venv/bin/python scripts/service_inference.py --models whisper voxtral qwen3_asr gemma4
 ```
 
 Run the same path with mandatory native Ollama fusion:
@@ -139,6 +133,16 @@ Gemma 4 chunk inference batches 30-second chunks by default:
 ```
 
 Set `--gemma-chunk-batch-size 1` to preserve the old sequential behavior. If `--gemma-prompt-append-transcripts` is enabled, Gemma stays sequential because each chunk prompt depends on previous chunk output.
+
+Qwen3-ASR also supports bounded native batch inference. Its default remains conservative:
+
+```bash
+.venv/bin/python scripts/service_inference.py \
+  --models qwen3_asr \
+  --qwen-max-inference-batch-size 1
+```
+
+Raise the value only after checking VRAM use on representative recording lengths. Values at or below zero put the full pending sweep into one generation batch.
 
 ## Worker Mode
 

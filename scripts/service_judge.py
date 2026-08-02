@@ -595,7 +595,6 @@ def main() -> int:
         dtype="auto",
         device="auto",
         max_new_tokens=0,
-        qwen_python=None,
         qwen_max_inference_batch_size=8,
         qwen_max_new_tokens=0,
         qwen_attn_implementation="",

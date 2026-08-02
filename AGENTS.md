@@ -11,10 +11,10 @@
 ## Current Architecture
 
 - Benchmark path stays vLLM-based for consistent model comparison.
-- Service path uses in-process or isolated runtimes to reduce cold-start overhead:
+- Service path uses in-process runtimes to reduce cold-start overhead:
   - `whisper` via native `transformers`
   - `voxtral` via native `transformers`
-  - `qwen3_asr` via an isolated `qwen-asr` worker
+  - `qwen3_asr` via native `transformers`
   - `gemma4` via native `transformers` as a 30-second chunked baseline
 - Service execution uses a model sweep: load one backend, process the pending batch, unload it, then move to the next backend.
 - Fusion is mandatory in worker mode whenever at least one ASR transcript exists.
@@ -36,7 +36,6 @@
 - `scripts/fuse_pipeline.py` - Ollama fuse engine and debug artifacts
 - `scripts/fuse_replay.py` - saved-fixture fuse replay
 - `scripts/service_judge.py` - optional offline judge and model usefulness reports
-- `scripts/qwen_asr_worker.py` - isolated Qwen3-ASR worker
 - `deploy/systemd/` - user and system service examples
 - `docs/` - design notes, roadmap, and model candidate notes
 - `tests/` - pytest coverage
@@ -57,13 +56,13 @@
 - Worker minimum file age: `300` seconds.
 - Gemma 4 chunk size: `30` seconds.
 - Gemma 4 chunk batch size: `4`.
-- Qwen worker batch size: conservative by default.
+- Qwen native inference batch size: conservative by default.
 - Daily note boundary: local `05:00`.
 
 ## Next Iteration Backlog
 
 - Run more real offline judge reviews and decide whether every ASR backend earns its runtime cost.
-- Revisit VibeVoice only if the plugin-backed vLLM deployment becomes worth documenting as a first-class path.
+- Revisit VibeVoice through its native `transformers` path if diarization and long-form timestamps justify its runtime cost.
 - Allow the worker to pick up newly arrived audio at the current sweep stage, with already-passed stages handled in the next cycle.
 - Evaluate bounded multi-audio inference batches for `whisper`, `voxtral`, and `qwen3_asr` when recording lengths and backend APIs make it practical.
 - Add WER/CER scoring once reference transcripts exist.

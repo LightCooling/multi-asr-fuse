@@ -163,27 +163,21 @@ def parse_args() -> argparse.Namespace:
         help="Override generation length for all ASR backends when > 0.",
     )
     parser.add_argument(
-        "--qwen-python",
-        type=Path,
-        default=env_path("QWEN_PYTHON"),
-        help="Python interpreter for the isolated qwen-asr worker.",
-    )
-    parser.add_argument(
         "--qwen-max-inference-batch-size",
         type=int,
         default=env_int("QWEN_MAX_INFERENCE_BATCH_SIZE", 1),
-        help="Batch size limit passed to qwen-asr.",
+        help="Maximum native Qwen3-ASR audio batch size. Values <= 0 batch the full sweep.",
     )
     parser.add_argument(
         "--qwen-max-new-tokens",
         type=int,
         default=env_int("QWEN_MAX_NEW_TOKENS", 0),
-        help="Override generation length for the isolated qwen-asr worker when > 0.",
+        help="Override native Qwen3-ASR generation length when > 0.",
     )
     parser.add_argument(
         "--qwen-attn-implementation",
         default=env_str("QWEN_ATTN_IMPLEMENTATION", ""),
-        help="Optional attention implementation for qwen-asr, e.g. flash_attention_2.",
+        help="Optional attention implementation for native Qwen3-ASR, e.g. flash_attention_2.",
     )
     parser.add_argument(
         "--force-renormalize",
@@ -531,7 +525,6 @@ def build_service_options(args: argparse.Namespace, output_dir: Path) -> svc.Ser
         dtype=args.dtype,
         device=args.device,
         max_new_tokens=args.max_new_tokens,
-        qwen_python=svc.resolve_qwen_python(args.qwen_python),
         qwen_max_inference_batch_size=args.qwen_max_inference_batch_size,
         qwen_max_new_tokens=args.qwen_max_new_tokens,
         qwen_attn_implementation=args.qwen_attn_implementation,
@@ -817,8 +810,6 @@ def run_service_pipeline_subprocess(
     append_option(cmd, "--dtype", args.dtype)
     append_option(cmd, "--device", args.device)
     append_option(cmd, "--max-new-tokens", args.max_new_tokens)
-    if args.qwen_python:
-        append_option(cmd, "--qwen-python", args.qwen_python)
     append_option(cmd, "--qwen-max-inference-batch-size", args.qwen_max_inference_batch_size)
     append_option(cmd, "--qwen-max-new-tokens", args.qwen_max_new_tokens)
     if args.qwen_attn_implementation:

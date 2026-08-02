@@ -10,7 +10,7 @@ The benchmark and service paths optimize for different things.
 
 ## Service Path
 
-- Uses native or isolated in-process runtimes to avoid repeated HTTP server startup.
+- Uses native in-process runtimes to avoid repeated HTTP server startup.
 - Normalizes each recording once to 16 kHz mono WAV.
 - Runs a model sweep across all pending files.
 - Explicitly unloads each backend before loading the next one.
@@ -20,10 +20,10 @@ The benchmark and service paths optimize for different things.
 
 - `whisper`: native `transformers`, full-length by default.
 - `voxtral`: native `transformers`, full-length by default.
-- `qwen3_asr`: isolated `qwen-asr` worker because of dependency pinning.
+- `qwen3_asr`: native `transformers`, with a bounded multi-audio batch size of `1` by default.
 - `gemma4`: native `transformers`, 30-second chunked baseline.
 
-## Gemma Chunk Batching
+## Native Batching
 
 Gemma 4 is the first backend with internal batching in the service path. The worker still runs GPU-heavy stages sequentially, but one loaded Gemma backend can process several 30-second chunks in a single generation batch.
 
@@ -31,9 +31,11 @@ Gemma 4 is the first backend with internal batching in the service path. The wor
 - Set batch size to `1` for old sequential behavior.
 - Prompt-history mode stays sequential because each chunk depends on previous chunk text.
 
+Qwen3-ASR uses the batch API exposed by `transformers>=5.13.0`. `ASR_FUSE_QWEN_MAX_INFERENCE_BATCH_SIZE` limits how many pending recordings enter one generation call and remains `1` until representative VRAM measurements justify a larger default.
+
 ## Future Work
 
 - Let the worker pick up newly settled audio during the currently active backend stage, then process any missed earlier stages in the next sweep cycle.
-- Measure whether bounded multi-audio inference batches help `whisper`, `voxtral`, or the isolated Qwen worker, accounting for recording length spread and backend API limits.
+- Measure whether larger bounded multi-audio inference batches help `whisper`, `voxtral`, or native Qwen3-ASR, accounting for recording length spread and backend API limits.
 - Compare model usefulness against runtime cost using `scripts/service_judge.py`.
 - Revisit optional acceleration such as FlashAttention only after the current pipeline is stable.
