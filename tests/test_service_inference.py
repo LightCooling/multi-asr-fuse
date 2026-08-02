@@ -57,6 +57,48 @@ def test_qwen_uses_native_transformers_checkpoint(tmp_path):
     assert isinstance(svc.build_backend(config, make_options(tmp_path)), svc.Qwen3ASRBackend)
 
 
+def test_generation_token_budgets_match_backend_execution_modes(tmp_path):
+    options = make_options(tmp_path)
+
+    assert svc.SERVICE_MODEL_CONFIGS["whisper"].max_new_tokens == 0
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["voxtral"], options)
+        == 8192
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["qwen3_asr"], options)
+        == 8192
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["gemma4"], options)
+        == 1024
+    )
+
+    shared_override = svc.ServiceOptions(**{**options.__dict__, "max_new_tokens": 4096})
+    assert (
+        svc.resolve_generation_max_new_tokens(
+            svc.SERVICE_MODEL_CONFIGS["voxtral"], shared_override
+        )
+        == 4096
+    )
+
+    qwen_override = svc.ServiceOptions(
+        **{
+            **shared_override.__dict__,
+            "qwen_max_new_tokens": 16384,
+        }
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(
+            svc.SERVICE_MODEL_CONFIGS["qwen3_asr"], qwen_override
+        )
+        == 16384
+    )
+
+    with pytest.raises(ValueError, match="No generation token budget configured for whisper"):
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["whisper"], options)
+
+
 def test_qwen_native_batching_preserves_raw_and_parsed_text(tmp_path):
     options = make_options(tmp_path)
     options = svc.ServiceOptions(
@@ -133,6 +175,102 @@ def test_qwen_native_batching_preserves_raw_and_parsed_text(tmp_path):
     assert [row.normalized_text for row in results] == ["raw a", "raw b", "raw c"]
     assert [row.detected_language for row in results] == ["Russian", "Russian", "Russian"]
     assert all(row.status == "ok" for row in results)
+
+
+def test_voxtral_uses_dedicated_transcription_request(tmp_path):
+    backend = svc.VoxtralBackend(svc.SERVICE_MODEL_CONFIGS["voxtral"], make_options(tmp_path))
+    audio_row = sample_audio_rows()[0]
+    observed_requests: list[dict[str, Any]] = []
+
+    class FakeInputIds:
+        shape = (1, 4)
+
+    class FakeInputs(dict):
+        def __init__(self) -> None:
+            self.input_ids = FakeInputIds()
+            super().__init__(input_ids=self.input_ids)
+
+        def to(self, device, dtype):
+            assert device == "cuda:0"
+            assert dtype == "bfloat16"
+            return self
+
+    class FakeOutputs:
+        def __getitem__(self, key):
+            assert key == (slice(None), slice(4, None))
+            return ["generated tokens"]
+
+    class FakeProcessor:
+        def apply_transcription_request(self, **kwargs):
+            observed_requests.append(kwargs)
+            return FakeInputs()
+
+        def apply_chat_template(self, *args, **kwargs):
+            raise AssertionError("Voxtral ASR must not use the chat-template path")
+
+        def batch_decode(self, tokens, *, skip_special_tokens):
+            assert tokens == ["generated tokens"]
+            assert skip_special_tokens is True
+            return ["  dedicated transcription  "]
+
+    class FakeModel:
+        def generate(self, *, input_ids, max_new_tokens, do_sample):
+            assert isinstance(input_ids, FakeInputIds)
+            assert max_new_tokens == svc.SERVICE_MODEL_CONFIGS["voxtral"].max_new_tokens
+            assert do_sample is False
+            return FakeOutputs()
+
+    backend.processor = FakeProcessor()
+    backend.model = FakeModel()
+    backend.torch = type("FakeTorch", (), {"inference_mode": staticmethod(nullcontext)})()
+    backend.device = "cuda:0"
+    backend.dtype = "bfloat16"
+
+    result = backend.transcribe(audio_row, language="ru")
+
+    assert observed_requests == [
+        {
+            "audio": str(audio_row.normalized_wav),
+            "model_id": svc.SERVICE_MODEL_CONFIGS["voxtral"].model_id,
+            "language": "ru",
+            "return_tensors": "pt",
+        }
+    ]
+    assert result.status == "ok"
+    assert result.raw_text == "dedicated transcription"
+    assert result.normalized_text == "dedicated transcription"
+
+
+def test_voxtral_reports_incompatible_mistral_common(tmp_path, monkeypatch):
+    backend = svc.VoxtralBackend(svc.SERVICE_MODEL_CONFIGS["voxtral"], make_options(tmp_path))
+    fake_transformers = type(
+        "FakeTransformers",
+        (),
+        {
+            "utils": type(
+                "FakeUtils",
+                (),
+                {"is_mistral_common_available": staticmethod(lambda: False)},
+            )()
+        },
+    )()
+    monkeypatch.setattr(svc, "import_torch_and_transformers", lambda: (object(), fake_transformers))
+
+    with pytest.raises(svc.BackendUnavailableError, match=r"mistral-common\[audio\]>=1\.11\.5"):
+        backend.load()
+
+
+def test_voxtral_converts_missing_transcription_request_to_dependency_error(tmp_path):
+    backend = svc.VoxtralBackend(svc.SERVICE_MODEL_CONFIGS["voxtral"], make_options(tmp_path))
+
+    class BrokenProcessor:
+        def apply_transcription_request(self, **kwargs):
+            raise NameError("name 'TranscriptionRequest' is not defined")
+
+    backend.processor = BrokenProcessor()
+
+    with pytest.raises(svc.BackendUnavailableError, match="project-pinned mistral-common"):
+        backend._transcribe_via_openai_request(sample_audio_rows()[0], language="ru")
 
 
 def test_run_fuse_stage_unloads_ollama_model_after_success(tmp_path, monkeypatch):

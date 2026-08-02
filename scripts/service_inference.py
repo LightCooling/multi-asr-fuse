@@ -32,6 +32,8 @@ DEFAULT_MODELS: tuple[str, ...] = ("whisper", "voxtral", "qwen3_asr", "gemma4")
 DEFAULT_SAMPLE_RATE = 16000
 DEFAULT_GEMMA_CHUNK_SECONDS = 30.0
 DEFAULT_GEMMA_CHUNK_BATCH_SIZE = 4
+DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS = 8192
+DEFAULT_CHUNK_MAX_NEW_TOKENS = 1024
 DEFAULT_GEMMA_PROMPT = (
     "Transcribe this speech audio in its original language. "
     "Return only the transcript with punctuation and no commentary."
@@ -39,10 +41,6 @@ DEFAULT_GEMMA_PROMPT = (
 DEFAULT_GEMMA_APPEND_HEADER = (
     "Previously transcribed chunks from the same recording are provided below. "
     "Use them only as continuity context, trust the current audio first, and return only the current chunk transcript."
-)
-DEFAULT_VOXTRAL_PROMPT = (
-    "Transcribe this speech audio in its original language. "
-    "Return only the transcript text with punctuation and no commentary."
 )
 DEFAULT_FUSE_SYSTEM_PROMPT = fuse_pipeline.DEFAULT_FUSE_SYSTEM_PROMPT
 DEFAULT_FUSE_MAX_OUTPUT_TOKENS = fuse_pipeline.DEFAULT_FUSE_MAX_OUTPUT_TOKENS
@@ -146,31 +144,45 @@ SERVICE_MODEL_CONFIGS: dict[str, ServiceModelConfig] = {
         model_id="openai/whisper-large-v3-turbo",
         backend_kind="transformers_whisper",
         mode="full_length",
-        max_new_tokens=512,
+        # The Transformers ASR pipeline owns Whisper's per-segment generation limit.
+        max_new_tokens=0,
     ),
     "voxtral": ServiceModelConfig(
         key="voxtral",
         model_id="mistralai/Voxtral-Mini-3B-2507",
         backend_kind="transformers_voxtral",
         mode="full_length",
-        max_new_tokens=500,
+        max_new_tokens=DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS,
     ),
     "qwen3_asr": ServiceModelConfig(
         key="qwen3_asr",
         model_id="Qwen/Qwen3-ASR-1.7B-hf",
         backend_kind="transformers_qwen3_asr",
         mode="full_length",
-        max_new_tokens=2048,
+        max_new_tokens=DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS,
     ),
     "gemma4": ServiceModelConfig(
         key="gemma4",
         model_id="google/gemma-4-E4B-it",
         backend_kind="transformers_gemma4",
         mode="chunked_30s",
-        max_new_tokens=512,
+        max_new_tokens=DEFAULT_CHUNK_MAX_NEW_TOKENS,
         prompt=DEFAULT_GEMMA_PROMPT,
     ),
 }
+
+
+def resolve_generation_max_new_tokens(
+    config: ServiceModelConfig,
+    options: ServiceOptions,
+) -> int:
+    if config.key == "qwen3_asr" and options.qwen_max_new_tokens > 0:
+        return options.qwen_max_new_tokens
+    if options.max_new_tokens > 0:
+        return options.max_new_tokens
+    if config.max_new_tokens > 0:
+        return config.max_new_tokens
+    raise ValueError(f"No generation token budget configured for {config.key}.")
 
 
 def discover_audio_files(data_dir: Path, *, recursive: bool = False) -> list[Path]:
@@ -342,7 +354,7 @@ def parse_args() -> argparse.Namespace:
         "--max-new-tokens",
         type=int,
         default=0,
-        help="Override generation length for all backends when > 0.",
+        help="Override the generation ceiling for Voxtral, Qwen3-ASR, and Gemma 4 when > 0.",
     )
     parser.add_argument(
         "--qwen-max-inference-batch-size",
@@ -753,7 +765,13 @@ class WhisperBackend(BaseBackend):
 
 class VoxtralBackend(BaseBackend):
     def load(self) -> None:
-        self.torch, _ = import_torch_and_transformers()
+        self.torch, transformers = import_torch_and_transformers()
+        if not transformers.utils.is_mistral_common_available():
+            raise BackendUnavailableError(
+                "Voxtral with transformers==5.14.1 requires "
+                "mistral-common[audio]>=1.11.5. Run `uv sync` to install "
+                "the project-pinned version."
+            )
         from transformers import AutoProcessor, VoxtralForConditionalGeneration
 
         self.device = resolve_torch_device(self.torch, self.options.device)
@@ -766,11 +784,10 @@ class VoxtralBackend(BaseBackend):
         )
         self.model.to(self.device)
         self.model.eval()
-        self.transcription_prompt = DEFAULT_VOXTRAL_PROMPT
 
     def unload(self) -> None:
         torch_ref = self.torch
-        self.release_attrs("processor", "model", "device", "dtype", "transcription_prompt", "torch")
+        self.release_attrs("processor", "model", "device", "dtype", "torch")
         cleanup_torch_runtime(torch_ref)
 
     def _transcribe_via_openai_request(
@@ -778,47 +795,26 @@ class VoxtralBackend(BaseBackend):
         audio_row: NormalizedAudio,
         language: str | None,
     ) -> Any:
-        return self.processor.apply_transcription_request(
-            audio=str(audio_row.normalized_wav),
-            model_id=self.config.model_id,
-            language=language,
-            return_tensors="pt",
-            return_dict=True,
-        )
-
-    def _transcribe_via_chat_template(self, audio_row: NormalizedAudio) -> Any:
-        conversation = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "audio", "path": str(audio_row.normalized_wav)},
-                    {"type": "text", "text": self.transcription_prompt},
-                ],
-            }
-        ]
-        return self.processor.apply_chat_template(
-            conversation,
-            add_generation_prompt=True,
-        )
-
-    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
         try:
-            inputs = self._transcribe_via_openai_request(audio_row, language)
+            return self.processor.apply_transcription_request(
+                audio=str(audio_row.normalized_wav),
+                model_id=self.config.model_id,
+                language=language,
+                return_tensors="pt",
+            )
         except NameError as exc:
             if "TranscriptionRequest" not in str(exc):
                 raise
-            try:
-                inputs = self._transcribe_via_chat_template(audio_row)
-            except Exception as fallback_exc:
-                raise RuntimeError(
-                    "Voxtral transcription request path requires `mistral-common[audio]`, "
-                    "and the chat-template fallback also failed. Install `mistral-common[audio]` "
-                    "or inspect the backend compatibility. "
-                    f"Original error: {type(exc).__name__}: {exc}. "
-                    f"Fallback error: {type(fallback_exc).__name__}: {fallback_exc}"
-                ) from fallback_exc
+            raise BackendUnavailableError(
+                "Voxtral transcription support is unavailable because "
+                "mistral-common is incompatible with transformers. Run `uv sync` "
+                "to install the project-pinned mistral-common[audio] version."
+            ) from exc
+
+    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
+        inputs = self._transcribe_via_openai_request(audio_row, language)
         inputs = inputs.to(self.device, dtype=self.dtype)
-        max_new_tokens = self.options.max_new_tokens or self.config.max_new_tokens
+        max_new_tokens = resolve_generation_max_new_tokens(self.config, self.options)
         with self.torch.inference_mode():
             outputs = self.model.generate(
                 **inputs,
@@ -927,7 +923,7 @@ class Gemma4Backend(BaseBackend):
         )
         inputs = inputs.to(self.device, dtype=self.dtype)
         prompt_tokens = inputs["input_ids"].shape[1]
-        max_new_tokens = self.options.max_new_tokens or self.config.max_new_tokens
+        max_new_tokens = resolve_generation_max_new_tokens(self.config, self.options)
         with self.torch.inference_mode():
             outputs = self.model.generate(
                 **inputs,
@@ -1116,11 +1112,7 @@ class Qwen3ASRBackend(BaseBackend):
         )
         inputs = inputs.to(self.device, self.dtype)
         prompt_tokens = inputs["input_ids"].shape[1]
-        max_new_tokens = (
-            self.options.qwen_max_new_tokens
-            or self.options.max_new_tokens
-            or self.config.max_new_tokens
-        )
+        max_new_tokens = resolve_generation_max_new_tokens(self.config, self.options)
         with self.torch.inference_mode():
             outputs = self.model.generate(
                 **inputs,
@@ -1628,10 +1620,12 @@ def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: S
     print(f"- gemma_chunk_batch_size: {options.gemma_chunk_batch_size}")
     print(f"- gemma_prompt_append_transcripts: {options.gemma_prompt_append_transcripts}")
     print(f"- qwen_max_inference_batch_size: {options.qwen_max_inference_batch_size}")
-    print(
-        "- qwen_max_new_tokens: "
-        f"{options.qwen_max_new_tokens or options.max_new_tokens or SERVICE_MODEL_CONFIGS['qwen3_asr'].max_new_tokens}"
-    )
+    for model_key in model_keys:
+        if model_key == "whisper":
+            print("- whisper_max_new_tokens: pipeline-managed per segment")
+            continue
+        config = SERVICE_MODEL_CONFIGS[model_key]
+        print(f"- {model_key}_max_new_tokens: {resolve_generation_max_new_tokens(config, options)}")
     print(f"- ollama_base_url: {options.ollama_base_url}")
     print(f"- ollama_model: {options.ollama_model or 'not configured'}")
     print(f"- fuse_max_output_tokens ceiling: {options.fuse_max_output_tokens}")

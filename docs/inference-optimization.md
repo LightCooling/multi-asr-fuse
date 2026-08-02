@@ -23,6 +23,8 @@ The benchmark and service paths optimize for different things.
 - `qwen3_asr`: native `transformers`, with a bounded multi-audio batch size of `1` by default.
 - `gemma4`: native `transformers`, 30-second chunked baseline.
 
+Voxtral and Qwen3-ASR have an 8192-token output ceiling per full recording. Gemma 4 has a 1024-token ceiling per 30-second chunk. Whisper delegates its per-segment generation limit to the Transformers long-form pipeline. These ceilings prevent runaway generation; EOS still ends normal transcripts early.
+
 ## Native Batching
 
 Gemma 4 is the first backend with internal batching in the service path. The worker still runs GPU-heavy stages sequentially, but one loaded Gemma backend can process several 30-second chunks in a single generation batch.

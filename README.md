@@ -49,10 +49,10 @@ For vLLM benchmark runs, install a CUDA wheel that matches your host. On CUDA 13
 uv pip install -U "vllm[audio]" \
   --torch-backend=cu130 \
   --extra-index-url https://wheels.vllm.ai/nightly/cu130
-uv pip install "mistral-common[audio]" websockets soxr librosa soundfile
+uv pip install "mistral-common[audio]==1.11.6" websockets soxr librosa soundfile
 ```
 
-For the service path, the main environment needs a compatible PyTorch build, the tested `transformers==5.14.1`, `mistral-common[audio]`, and `watchdog`. Qwen3-ASR now uses the Transformers-native `-hf` checkpoint in that same environment; no separate Qwen virtualenv is needed.
+For the service path, the main environment needs a compatible PyTorch build, the tested `transformers==5.14.1`, `mistral-common[audio]==1.11.6`, and `watchdog`. Qwen3-ASR now uses the Transformers-native `-hf` checkpoint in that same environment; no separate Qwen virtualenv is needed.
 
 Ollama is treated as an external already-running service for fusion and judge steps.
 
@@ -143,6 +143,8 @@ Qwen3-ASR also supports bounded native batch inference. Its default remains cons
 ```
 
 Raise the value only after checking VRAM use on representative recording lengths. Values at or below zero put the full pending sweep into one generation batch.
+
+Voxtral and Qwen3-ASR use an 8192-token generation ceiling for each full recording. Gemma 4 uses 1024 tokens per 30-second chunk. These are safety ceilings rather than requested output lengths: generation normally stops earlier at EOS. Whisper long-form inference keeps the Transformers pipeline's native per-segment limits. Use `--max-new-tokens` or `ASR_FUSE_MAX_NEW_TOKENS` only when a different shared ceiling is needed.
 
 ## Worker Mode
 

@@ -50,7 +50,7 @@ class ModelConfig:
     interface: str
     port: int
     request_model_id: str | None = None
-    max_tokens: int = 512
+    max_tokens: int = 8192
     prompt: str | None = None
     server_args: tuple[str, ...] = ()
     startup_env: tuple[tuple[str, str], ...] = ()
