@@ -160,7 +160,7 @@ def parse_args() -> argparse.Namespace:
         "--max-new-tokens",
         type=int,
         default=env_int("MAX_NEW_TOKENS", 0),
-        help="Override the generation ceiling for Voxtral, Qwen3-ASR, and Gemma 4 when > 0.",
+        help="Override the generation ceiling for generative ASR backends when > 0.",
     )
     parser.add_argument(
         "--qwen-max-inference-batch-size",

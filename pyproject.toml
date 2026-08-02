@@ -4,11 +4,15 @@ version = "0.1.0"
 description = "Local multi-ASR transcription, fusion, and audio-journal pipeline."
 requires-python = ">=3.10"
 dependencies = [
+  "hydra-core>=1.3.2",
   "librosa>=0.11.0",
   "mistral-common[audio]==1.11.6",
   "numpy",
+  "omegaconf>=2.3.0",
   "openai>=1.75.0",
+  "sentencepiece>=0.2.1",
   "torch>=2.11.0",
+  "torchaudio==2.11.0",
   "torchvision>=0.26.0",
   "transformers==5.14.1",
   "watchdog>=6.0.0",

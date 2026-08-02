@@ -57,6 +57,26 @@ def test_qwen_uses_native_transformers_checkpoint(tmp_path):
     assert isinstance(svc.build_backend(config, make_options(tmp_path)), svc.Qwen3ASRBackend)
 
 
+def test_candidate_model_configs_build_expected_backends(tmp_path):
+    options = make_options(tmp_path)
+    expected_backends = {
+        "gigaam": svc.GigaAMBackend,
+        "vibevoice": svc.VibeVoiceBackend,
+        "nemotron": svc.NemotronBackend,
+        "parakeet": svc.ParakeetBackend,
+    }
+
+    for model_key, backend_type in expected_backends.items():
+        config = svc.SERVICE_MODEL_CONFIGS[model_key]
+        assert isinstance(svc.build_backend(config, options), backend_type)
+
+    gigaam = svc.SERVICE_MODEL_CONFIGS["gigaam"]
+    assert gigaam.revision == svc.GIGAAM_LARGE_CTC_REVISION
+    assert gigaam.trust_remote_code is True
+    assert svc.SERVICE_MODEL_CONFIGS["vibevoice"].model_id == "microsoft/VibeVoice-ASR-HF"
+    assert all("0.6B-hf" not in config.model_id for config in svc.SERVICE_MODEL_CONFIGS.values())
+
+
 def test_generation_token_budgets_match_backend_execution_modes(tmp_path):
     options = make_options(tmp_path)
 
@@ -72,6 +92,18 @@ def test_generation_token_budgets_match_backend_execution_modes(tmp_path):
     assert (
         svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["gemma4"], options)
         == 1024
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["vibevoice"], options)
+        == 32768
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["nemotron"], options)
+        == 8192
+    )
+    assert (
+        svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["parakeet"], options)
+        == 8192
     )
 
     shared_override = svc.ServiceOptions(**{**options.__dict__, "max_new_tokens": 4096})
@@ -97,6 +129,222 @@ def test_generation_token_budgets_match_backend_execution_modes(tmp_path):
 
     with pytest.raises(ValueError, match="No generation token budget configured for whisper"):
         svc.resolve_generation_max_new_tokens(svc.SERVICE_MODEL_CONFIGS["whisper"], options)
+
+
+def test_gigaam_rejects_unreviewed_remote_code_hash(tmp_path, monkeypatch):
+    import transformers
+
+    remote_code = tmp_path / "modeling_gigaam.py"
+    remote_code.write_text("raise RuntimeError('not reviewed')\n", encoding="utf-8")
+    monkeypatch.setattr(svc, "import_torch_and_transformers", lambda: (object(), object()))
+    monkeypatch.setattr(
+        transformers.utils,
+        "cached_file",
+        lambda *args, **kwargs: str(remote_code),
+    )
+    backend = svc.GigaAMBackend(svc.SERVICE_MODEL_CONFIGS["gigaam"], make_options(tmp_path))
+
+    with pytest.raises(svc.BackendUnavailableError, match="SHA-256 does not match"):
+        backend.load()
+
+
+def test_gigaam_clears_remote_flash_import_traceback(monkeypatch):
+    import gc
+    import sys
+    import types
+    import weakref
+
+    wrapper_module_name = "test_gigaam_wrapper"
+    inner_module_name = "test_gigaam_inner"
+    wrapper_module = types.ModuleType(wrapper_module_name)
+    inner_module = types.ModuleType(inner_module_name)
+    wrapper_type = type("Wrapper", (), {"__module__": wrapper_module_name})
+    inner_type = type("Inner", (), {"__module__": inner_module_name})
+    wrapper = wrapper_type()
+    wrapper.model = inner_type()
+
+    def capture_import_error(retained_model):
+        try:
+            raise ImportError("optional flash_attn is absent")
+        except ImportError as exc:
+            assert retained_model is not None
+            return exc
+
+    import_error = capture_import_error(wrapper)
+    wrapper_module.IMPORT_FLASH_ERR = import_error
+    inner_module.IMPORT_FLASH_ERR = import_error
+    monkeypatch.setitem(sys.modules, wrapper_module_name, wrapper_module)
+    monkeypatch.setitem(sys.modules, inner_module_name, inner_module)
+    wrapper_ref = weakref.ref(wrapper)
+
+    svc.GigaAMBackend.clear_remote_import_tracebacks(wrapper)
+
+    assert import_error.__traceback__ is None
+    assert wrapper_module.IMPORT_FLASH_ERR is None
+    assert inner_module.IMPORT_FLASH_ERR is None
+    del import_error
+    del wrapper
+    gc.collect()
+    assert wrapper_ref() is None
+
+
+def test_gigaam_uses_reviewed_short_chunk_batches(tmp_path, monkeypatch):
+    backend = svc.GigaAMBackend(svc.SERVICE_MODEL_CONFIGS["gigaam"], make_options(tmp_path))
+    observed_batches: list[list[str]] = []
+    chunks = [f"chunk-{index}" for index in range(6)]
+    monkeypatch.setattr(svc, "load_wav_array", lambda path: path)
+    monkeypatch.setattr(
+        svc,
+        "split_waveform_into_chunks",
+        lambda waveform, chunk_seconds: chunks,
+    )
+
+    def fake_decode(current_chunks):
+        observed_batches.append(list(current_chunks))
+        return [f"text-{chunk}" for chunk in current_chunks]
+
+    monkeypatch.setattr(backend, "decode_chunk_batch", fake_decode)
+
+    result = backend.transcribe(sample_audio_rows()[0], language="ru")
+
+    assert observed_batches == [chunks[:4], chunks[4:]]
+    assert result.status == "ok"
+    assert result.chunk_count == 6
+    assert result.chunk_batch_size == 4
+    assert result.chunk_inference_batches == 2
+    assert result.chunk_texts == [f"text-{chunk}" for chunk in chunks]
+
+
+def test_vibevoice_preserves_structured_raw_transcription(tmp_path):
+    backend = svc.VibeVoiceBackend(svc.SERVICE_MODEL_CONFIGS["vibevoice"], make_options(tmp_path))
+    audio_row = sample_audio_rows()[0]
+
+    class FakeInputIds:
+        shape = (1, 5)
+
+    class FakeInputs(dict):
+        def to(self, device, dtype):
+            assert device == "cuda:0"
+            assert dtype == "bfloat16"
+            return self
+
+    class FakeOutputs:
+        def __getitem__(self, key):
+            assert key == (slice(None), slice(5, None))
+            return ["generated"]
+
+    class FakeProcessor:
+        def apply_transcription_request(self, *, audio):
+            assert audio == str(audio_row.normalized_wav)
+            return FakeInputs(input_ids=FakeInputIds())
+
+        def decode(self, generated, *, return_format):
+            assert generated == ["generated"]
+            if return_format == "raw":
+                return ['[{"Start":0,"Speaker":0,"Content":"raw text"}]']
+            if return_format == "transcription_only":
+                return ["  raw   text  "]
+            raise AssertionError(return_format)
+
+    class FakeModel:
+        def generate(
+            self,
+            *,
+            input_ids,
+            max_new_tokens,
+            do_sample,
+            acoustic_tokenizer_chunk_size,
+        ):
+            assert isinstance(input_ids, FakeInputIds)
+            assert max_new_tokens == svc.DEFAULT_STRUCTURED_LONGFORM_MAX_NEW_TOKENS
+            assert do_sample is False
+            assert (
+                acoustic_tokenizer_chunk_size
+                == svc.VIBEVOICE_ACOUSTIC_TOKENIZER_CHUNK_SIZE
+            )
+            return FakeOutputs()
+
+    backend.processor = FakeProcessor()
+    backend.model = FakeModel()
+    backend.torch = type("FakeTorch", (), {"inference_mode": staticmethod(nullcontext)})()
+    backend.device = "cuda:0"
+    backend.dtype = "bfloat16"
+
+    result = backend.transcribe(audio_row, language="ru")
+
+    assert result.status == "ok"
+    assert result.raw_text == '[{"Start":0,"Speaker":0,"Content":"raw text"}]'
+    assert result.normalized_text == "raw text"
+
+
+def test_nemotron_auto_detects_language_tag(tmp_path, monkeypatch):
+    backend = svc.NemotronBackend(svc.SERVICE_MODEL_CONFIGS["nemotron"], make_options(tmp_path))
+    observed_request: dict[str, Any] = {}
+    monkeypatch.setattr(svc, "load_wav_array", lambda path: [0.0, 0.1])
+
+    class FakeInputs(dict):
+        def to(self, device, dtype):
+            assert device == "cuda:0"
+            assert dtype == "bfloat16"
+            return self
+
+    class FakeProcessor:
+        def __call__(self, waveform, **kwargs):
+            observed_request.update(kwargs)
+            assert waveform == [0.0, 0.1]
+            return FakeInputs(input_features="features")
+
+        def decode(self, sequences, *, skip_special_tokens):
+            assert sequences == ["tokens"]
+            return ["Пример.<ru-RU>" if not skip_special_tokens else "  Пример.  "]
+
+    class FakeModel:
+        def generate(self, *, input_features, max_new_tokens, return_dict_in_generate):
+            assert input_features == "features"
+            assert max_new_tokens == svc.DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS
+            assert return_dict_in_generate is True
+            return type("Output", (), {"sequences": ["tokens"]})()
+
+    backend.processor = FakeProcessor()
+    backend.model = FakeModel()
+    backend.torch = type("FakeTorch", (), {"inference_mode": staticmethod(nullcontext)})()
+    backend.device = "cuda:0"
+    backend.dtype = "bfloat16"
+
+    result = backend.transcribe(sample_audio_rows()[0], language=None)
+
+    assert observed_request == {
+        "sampling_rate": svc.DEFAULT_SAMPLE_RATE,
+        "language": "auto",
+        "return_tensors": "pt",
+    }
+    assert result.status == "ok"
+    assert result.raw_text == "Пример.<ru-RU>"
+    assert result.normalized_text == "Пример."
+    assert result.detected_language == "ru-RU"
+
+
+def test_parakeet_uses_bounded_long_audio_chunks(tmp_path, monkeypatch):
+    backend = svc.ParakeetBackend(svc.SERVICE_MODEL_CONFIGS["parakeet"], make_options(tmp_path))
+    observed_chunk_seconds: list[float] = []
+    monkeypatch.setattr(svc, "load_wav_array", lambda path: ["a", "b", "c"])
+
+    def fake_split(waveform, chunk_seconds):
+        assert waveform == ["a", "b", "c"]
+        observed_chunk_seconds.append(chunk_seconds)
+        return waveform
+
+    monkeypatch.setattr(svc, "split_waveform_into_chunks", fake_split)
+    monkeypatch.setattr(backend, "decode_chunk", lambda chunk: f"text-{chunk}")
+
+    result = backend.transcribe(sample_audio_rows()[0], language="ru")
+
+    assert observed_chunk_seconds == [svc.PARAKEET_CHUNK_SECONDS]
+    assert result.status == "ok"
+    assert result.raw_text == "text-a text-b text-c"
+    assert result.chunk_count == 3
+    assert result.chunk_batch_size == 1
+    assert result.chunk_inference_batches == 3
 
 
 def test_qwen_native_batching_preserves_raw_and_parsed_text(tmp_path):

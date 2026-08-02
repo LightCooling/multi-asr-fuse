@@ -4,6 +4,7 @@
 
 - Validate Gemma chunk batching on real service runs.
 - Run offline judge reports over recent service artifacts.
+- Compare opt-in GigaAM, Parakeet, Nemotron, and VibeVoice contributions against their runtime cost.
 - Decide which ASR backends are worth keeping in the default service set.
 - Let the worker admit newly settled audio into the currently active sweep stage, while deferring stages that already ran to the next cycle.
 - Keep synthetic fixtures and public docs clean as the repository evolves.
@@ -13,7 +14,7 @@
 - Add optional human-review scoring columns if manual comparison becomes repetitive.
 - Add WER/CER once reference transcripts exist.
 - Evaluate larger bounded multi-audio inference batches for `whisper`, `voxtral`, and `qwen3_asr`, subject to recording length spread and backend support.
-- Revisit VibeVoice through native `transformers` if diarization and long-form timestamps justify its runtime cost.
+- Evaluate Nemotron's native streaming path against the integrated offline path.
 - Consider additional ASR candidates only when they have a clear local inference story and multilingual coverage.
 
 ## Non-Goals

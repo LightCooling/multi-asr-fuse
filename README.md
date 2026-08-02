@@ -18,6 +18,14 @@ The default service ASR set is:
 - `qwen3_asr` -> `Qwen/Qwen3-ASR-1.7B-hf` through native `transformers`
 - `gemma4` -> `google/gemma-4-E4B-it` as a chunked 30-second multimodal baseline
 
+Additional service backends are available for explicit evaluation without increasing the
+default worker cost:
+
+- `gigaam` -> pinned `large_ctc` revision of `ai-sage/GigaAM-Multilingual`, in reviewed 20-second batches
+- `parakeet` -> `nvidia/parakeet-tdt-0.6b-v3`, in bounded four-minute chunks
+- `nemotron` -> `nvidia/nemotron-3.5-asr-streaming-0.6b`, using its offline full-length API
+- `vibevoice` -> `microsoft/VibeVoice-ASR-HF`, preserving diarization and timestamp output
+
 ## Repository Layout
 
 - `scripts/benchmark_stt.py` - vLLM benchmark runner
@@ -52,7 +60,7 @@ uv pip install -U "vllm[audio]" \
 uv pip install "mistral-common[audio]==1.11.6" websockets soxr librosa soundfile
 ```
 
-For the service path, the main environment needs a compatible PyTorch build, the tested `transformers==5.14.1`, `mistral-common[audio]==1.11.6`, and `watchdog`. Qwen3-ASR now uses the Transformers-native `-hf` checkpoint in that same environment; no separate Qwen virtualenv is needed.
+For the service path, the main environment needs a compatible PyTorch/torchaudio build, the tested `transformers==5.14.1`, `mistral-common[audio]==1.11.6`, and `watchdog`. Qwen3-ASR, VibeVoice, Nemotron, and Parakeet use native Transformers checkpoints. GigaAM additionally uses Hydra, OmegaConf, SentencePiece, and its reviewed remote implementation; `uv sync` installs the complete set.
 
 Ollama is treated as an external already-running service for fusion and judge steps.
 
@@ -76,7 +84,9 @@ Run a subset:
 uv run python scripts/benchmark_stt.py --models whisper voxtral
 ```
 
-`VibeVoice-ASR` is wired as an optional external plugin-backed endpoint, not as a managed `vllm serve` process:
+In benchmark mode, the older VibeVoice integration remains an optional external plugin-backed
+endpoint rather than a managed `vllm serve` process. Service mode instead uses the native
+`microsoft/VibeVoice-ASR-HF` checkpoint described below.
 
 ```bash
 export ASR_FUSE_VIBEVOICE_BASE_URL=http://127.0.0.1:8006/v1
@@ -144,7 +154,27 @@ Qwen3-ASR also supports bounded native batch inference. Its default remains cons
 
 Raise the value only after checking VRAM use on representative recording lengths. Values at or below zero put the full pending sweep into one generation batch.
 
-Voxtral and Qwen3-ASR use an 8192-token generation ceiling for each full recording. Gemma 4 uses 1024 tokens per 30-second chunk. These are safety ceilings rather than requested output lengths: generation normally stops earlier at EOS. Whisper long-form inference keeps the Transformers pipeline's native per-segment limits. Use `--max-new-tokens` or `ASR_FUSE_MAX_NEW_TOKENS` only when a different shared ceiling is needed.
+Run the new evaluation set explicitly:
+
+```bash
+.venv/bin/python scripts/service_inference.py \
+  --models gigaam parakeet nemotron vibevoice
+```
+
+GigaAM is intentionally locked to reviewed `large_ctc` commit
+`3905cd51c3ed4e88c8edf33f3302969ba480a327`. Before Transformers executes the remote module,
+the runner verifies source SHA-256
+`6d02e640fbb5738ab11c030520a68654ef32f4ff363723db10534cf8b5d5c0e7`. It never calls the
+remote `transcribe_longform`/Pyannote path; local 20-second chunking stays under the model's
+25-second short-form limit. See the [remote-code review](docs/gigaam-remote-code-review.md) for
+the inspected scope, findings, and runtime enforcement.
+
+Voxtral, Qwen3-ASR, Nemotron, and Parakeet use an 8192-token generation ceiling. VibeVoice uses
+32768 for structured long-form output, and Gemma 4 uses 1024 tokens per 30-second chunk. These
+are safety ceilings rather than requested output lengths: generation normally stops earlier.
+Whisper keeps the Transformers pipeline's native per-segment limits, while CTC-based GigaAM
+does not generate tokens. Use `--max-new-tokens` or `ASR_FUSE_MAX_NEW_TOKENS` only when a
+different shared ceiling is needed.
 
 ## Worker Mode
 

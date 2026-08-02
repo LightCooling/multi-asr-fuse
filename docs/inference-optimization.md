@@ -22,8 +22,16 @@ The benchmark and service paths optimize for different things.
 - `voxtral`: native `transformers`, full-length by default.
 - `qwen3_asr`: native `transformers`, with a bounded multi-audio batch size of `1` by default.
 - `gemma4`: native `transformers`, 30-second chunked baseline.
+- `gigaam`: reviewed remote Transformers implementation, 20-second chunks in batches of `4`.
+- `parakeet`: native `transformers`, bounded to 240-second chunks.
+- `nemotron`: native `transformers`, using its offline full-length API for the first comparison.
+- `vibevoice`: native `transformers`, full-length structured ASR with a 10-second acoustic-tokenizer chunk.
 
-Voxtral and Qwen3-ASR have an 8192-token output ceiling per full recording. Gemma 4 has a 1024-token ceiling per 30-second chunk. Whisper delegates its per-segment generation limit to the Transformers long-form pipeline. These ceilings prevent runaway generation; EOS still ends normal transcripts early.
+Voxtral, Qwen3-ASR, Nemotron, and Parakeet have an 8192-token output ceiling. VibeVoice has a
+32768-token ceiling for its timestamped speaker structure, and Gemma 4 has 1024 tokens per
+30-second chunk. Whisper delegates its per-segment limit to the Transformers long-form pipeline;
+GigaAM is CTC and has no generative token budget. These ceilings prevent runaway generation;
+normal stopping conditions still end transcripts early.
 
 ## Native Batching
 
@@ -35,9 +43,21 @@ Gemma 4 is the first backend with internal batching in the service path. The wor
 
 Qwen3-ASR uses the batch API exposed by `transformers>=5.13.0`. `ASR_FUSE_QWEN_MAX_INFERENCE_BATCH_SIZE` limits how many pending recordings enter one generation call and remains `1` until representative VRAM measurements justify a larger default.
 
+GigaAM batches up to four 20-second chunks inside one loaded backend. The fixed chunk size stays
+below its reviewed short-form API's 25-second boundary without invoking the remote
+`transcribe_longform` implementation. Parakeet uses one 240-second chunk at a time; this is a
+workstation-safe bound rather than the model's published maximum.
+
+VibeVoice keeps the recording logically full-length while its acoustic tokenizers process
+240000-sample (10-second at 24 kHz) chunks with convolution state caching. Transformers 5.14.1
+may warn about a 450-token top-level position limit; that value describes the default acoustic
+chunk, while the nested text model has a 131072-token context. Structured output continues past
+that warning and remains bounded by the explicit 32768-token generation ceiling.
+
 ## Future Work
 
 - Let the worker pick up newly settled audio during the currently active backend stage, then process any missed earlier stages in the next sweep cycle.
 - Measure whether larger bounded multi-audio inference batches help `whisper`, `voxtral`, or native Qwen3-ASR, accounting for recording length spread and backend API limits.
 - Compare model usefulness against runtime cost using `scripts/service_judge.py`.
+- Compare Nemotron's native streaming generator with the initial offline full-length path.
 - Revisit optional acceleration such as FlashAttention only after the current pipeline is stable.

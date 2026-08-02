@@ -6,12 +6,16 @@ from __future__ import annotations
 import argparse
 import gc
 import fuse_pipeline
+import hashlib
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import traceback
+import types
 import wave
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +38,13 @@ DEFAULT_GEMMA_CHUNK_SECONDS = 30.0
 DEFAULT_GEMMA_CHUNK_BATCH_SIZE = 4
 DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS = 8192
 DEFAULT_CHUNK_MAX_NEW_TOKENS = 1024
+DEFAULT_STRUCTURED_LONGFORM_MAX_NEW_TOKENS = 32768
+GIGAAM_CHUNK_SECONDS = 20.0
+GIGAAM_CHUNK_BATCH_SIZE = 4
+GIGAAM_LARGE_CTC_REVISION = "3905cd51c3ed4e88c8edf33f3302969ba480a327"
+GIGAAM_AUDITED_CODE_SHA256 = "6d02e640fbb5738ab11c030520a68654ef32f4ff363723db10534cf8b5d5c0e7"
+PARAKEET_CHUNK_SECONDS = 240.0
+VIBEVOICE_ACOUSTIC_TOKENIZER_CHUNK_SIZE = 240000
 DEFAULT_GEMMA_PROMPT = (
     "Transcribe this speech audio in its original language. "
     "Return only the transcript with punctuation and no commentary."
@@ -77,6 +88,8 @@ class ServiceModelConfig:
     mode: str
     max_new_tokens: int
     prompt: str | None = None
+    revision: str | None = None
+    trust_remote_code: bool = False
 
 
 @dataclass(frozen=True)
@@ -169,6 +182,36 @@ SERVICE_MODEL_CONFIGS: dict[str, ServiceModelConfig] = {
         max_new_tokens=DEFAULT_CHUNK_MAX_NEW_TOKENS,
         prompt=DEFAULT_GEMMA_PROMPT,
     ),
+    "gigaam": ServiceModelConfig(
+        key="gigaam",
+        model_id="ai-sage/GigaAM-Multilingual",
+        backend_kind="transformers_gigaam_remote",
+        mode="chunked_20s",
+        max_new_tokens=0,
+        revision=GIGAAM_LARGE_CTC_REVISION,
+        trust_remote_code=True,
+    ),
+    "vibevoice": ServiceModelConfig(
+        key="vibevoice",
+        model_id="microsoft/VibeVoice-ASR-HF",
+        backend_kind="transformers_vibevoice_asr",
+        mode="full_length_diarized",
+        max_new_tokens=DEFAULT_STRUCTURED_LONGFORM_MAX_NEW_TOKENS,
+    ),
+    "nemotron": ServiceModelConfig(
+        key="nemotron",
+        model_id="nvidia/nemotron-3.5-asr-streaming-0.6b",
+        backend_kind="transformers_nemotron3_5_asr",
+        mode="offline_full_length",
+        max_new_tokens=DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS,
+    ),
+    "parakeet": ServiceModelConfig(
+        key="parakeet",
+        model_id="nvidia/parakeet-tdt-0.6b-v3",
+        backend_kind="transformers_parakeet_tdt",
+        mode="chunked_240s",
+        max_new_tokens=DEFAULT_FULL_LENGTH_MAX_NEW_TOKENS,
+    ),
 }
 
 
@@ -183,6 +226,14 @@ def resolve_generation_max_new_tokens(
     if config.max_new_tokens > 0:
         return config.max_new_tokens
     raise ValueError(f"No generation token budget configured for {config.key}.")
+
+
+def first_decoded_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)) and value:
+        return str(value[0]).strip()
+    return ""
 
 
 def discover_audio_files(data_dir: Path, *, recursive: bool = False) -> list[Path]:
@@ -354,7 +405,7 @@ def parse_args() -> argparse.Namespace:
         "--max-new-tokens",
         type=int,
         default=0,
-        help="Override the generation ceiling for Voxtral, Qwen3-ASR, and Gemma 4 when > 0.",
+        help="Override the generation ceiling for generative ASR backends when > 0.",
     )
     parser.add_argument(
         "--qwen-max-inference-batch-size",
@@ -569,7 +620,7 @@ def load_wav_array(path: Path) -> Any:
         import numpy as np
     except ModuleNotFoundError as exc:
         raise RuntimeError(
-            "numpy is required to load normalized WAV data for the Gemma 4 chunked baseline."
+            "numpy is required to load normalized WAV data for service inference backends."
         ) from exc
 
     with wave.open(str(path), "rb") as handle:
@@ -590,7 +641,7 @@ def load_wav_array(path: Path) -> Any:
 
 def split_waveform_into_chunks(waveform: Any, chunk_seconds: float) -> list[Any]:
     if chunk_seconds <= 0:
-        raise ValueError("--gemma-chunk-seconds must be positive")
+        raise ValueError("chunk_seconds must be positive")
     duration_sec = len(waveform) / DEFAULT_SAMPLE_RATE
     ranges = build_chunk_ranges(duration_sec, chunk_seconds, 0.0)
     chunks: list[Any] = []
@@ -661,6 +712,13 @@ def cleanup_torch_runtime(torch: Any | None) -> None:
             except Exception:
                 pass
     gc.collect()
+
+
+def compact_recurrent_weights(model: Any) -> None:
+    for module in model.modules():
+        flatten_parameters = getattr(module, "flatten_parameters", None)
+        if callable(flatten_parameters):
+            flatten_parameters()
 
 
 def best_effort_global_cuda_cleanup() -> None:
@@ -1196,6 +1254,339 @@ class Qwen3ASRBackend(BaseBackend):
         return results
 
 
+class GigaAMBackend(BaseBackend):
+    @staticmethod
+    def clear_remote_import_tracebacks(model: Any) -> None:
+        """Break the remote module's exception -> Hydra frames -> model reference chain."""
+        module_names = {
+            "modeling_gigaam",
+            type(model).__module__,
+            type(model.model).__module__,
+        }
+        for module_name in module_names:
+            remote_module = sys.modules.get(module_name)
+            if remote_module is None or not hasattr(remote_module, "IMPORT_FLASH_ERR"):
+                continue
+            import_error = getattr(remote_module, "IMPORT_FLASH_ERR")
+            if isinstance(import_error, BaseException):
+                if import_error.__traceback__ is not None:
+                    traceback.clear_frames(import_error.__traceback__)
+                import_error.__traceback__ = None
+            remote_module.IMPORT_FLASH_ERR = None
+
+    def load(self) -> None:
+        if not self.config.trust_remote_code:
+            raise BackendUnavailableError("GigaAM requires its reviewed remote model implementation.")
+        if self.config.revision != GIGAAM_LARGE_CTC_REVISION:
+            raise BackendUnavailableError(
+                "GigaAM remote code must use the reviewed large_ctc commit "
+                f"{GIGAAM_LARGE_CTC_REVISION}."
+            )
+
+        self.torch, _ = import_torch_and_transformers()
+        try:
+            from transformers import AutoModel
+            from transformers.utils import cached_file
+        except ImportError as exc:
+            raise BackendUnavailableError(
+                "GigaAM requires the project-pinned Transformers installation."
+            ) from exc
+
+        remote_code_file = cached_file(
+            self.config.model_id,
+            "modeling_gigaam.py",
+            revision=self.config.revision,
+        )
+        if not remote_code_file:
+            raise BackendUnavailableError("Could not resolve the pinned GigaAM remote code file.")
+        actual_code_sha256 = hashlib.sha256(Path(remote_code_file).read_bytes()).hexdigest()
+        if actual_code_sha256 != GIGAAM_AUDITED_CODE_SHA256:
+            raise BackendUnavailableError(
+                "Refusing to execute GigaAM remote code because its SHA-256 does not match "
+                "the reviewed source. "
+                f"Expected {GIGAAM_AUDITED_CODE_SHA256}, got {actual_code_sha256}."
+            )
+
+        self.device = resolve_torch_device(self.torch, self.options.device)
+        pyannote_stub = None
+        if importlib.util.find_spec("pyannote") is None:
+            # Transformers statically treats imports under TYPE_CHECKING as runtime
+            # requirements. The reviewed GigaAM file only uses Pyannote annotations
+            # and its unused long-form VAD path, so avoid installing/executing it.
+            pyannote_stub = types.ModuleType("pyannote")
+            pyannote_stub.__path__ = []
+            sys.modules["pyannote"] = pyannote_stub
+        try:
+            try:
+                self.model = AutoModel.from_pretrained(
+                    self.config.model_id,
+                    revision=self.config.revision,
+                    trust_remote_code=True,
+                    low_cpu_mem_usage=True,
+                    weights_only=True,
+                )
+                self.clear_remote_import_tracebacks(self.model)
+            except ImportError as exc:
+                raise BackendUnavailableError(
+                    "GigaAM requires hydra-core, omegaconf, sentencepiece, soundfile, and "
+                    "a torchaudio build compatible with PyTorch. Run `uv sync`. "
+                    f"Original error: {type(exc).__name__}: {exc}"
+                ) from exc
+        finally:
+            if pyannote_stub is not None and sys.modules.get("pyannote") is pyannote_stub:
+                del sys.modules["pyannote"]
+        self.model.to(self.device)
+        self.model.eval()
+        self.dtype = next(self.model.parameters()).dtype
+
+    def unload(self) -> None:
+        torch_ref = self.torch
+        self.release_attrs("model", "device", "dtype", "torch")
+        cleanup_torch_runtime(torch_ref)
+
+    def decode_chunk_batch(self, chunks: list[Any]) -> list[str]:
+        if not chunks:
+            return []
+        waveforms = [
+            self.torch.as_tensor(chunk, dtype=self.dtype, device=self.device) for chunk in chunks
+        ]
+        lengths = self.torch.tensor(
+            [waveform.shape[-1] for waveform in waveforms],
+            dtype=self.torch.long,
+            device=self.device,
+        )
+        padded = self.torch.nn.utils.rnn.pad_sequence(waveforms, batch_first=True)
+        with self.torch.inference_mode():
+            encoded, encoded_lengths = self.model(padded, lengths)
+            # This private decoder belongs to the exact remote-code revision verified in load().
+            decoded = self.model.model._decode(
+                encoded,
+                encoded_lengths,
+                lengths,
+                False,
+            )
+        if len(decoded) != len(chunks):
+            raise RuntimeError(
+                f"GigaAM returned {len(decoded)} result(s) for a batch of {len(chunks)}."
+            )
+        return [str(item[0] or "").strip() for item in decoded]
+
+    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
+        del language
+        waveform = load_wav_array(audio_row.normalized_wav)
+        chunks = split_waveform_into_chunks(waveform, GIGAAM_CHUNK_SECONDS)
+        if not chunks:
+            raise RuntimeError("No audio chunks were produced for GigaAM.")
+
+        chunk_texts: list[str] = []
+        inference_batches = 0
+        for offset in range(0, len(chunks), GIGAAM_CHUNK_BATCH_SIZE):
+            current_chunks = chunks[offset : offset + GIGAAM_CHUNK_BATCH_SIZE]
+            decoded = self.decode_chunk_batch(current_chunks)
+            inference_batches += 1
+            chunk_texts.extend(text for text in decoded if text)
+
+        raw_text = " ".join(chunk_texts).strip()
+        return BackendResult(
+            status="ok" if raw_text else "error",
+            raw_text=raw_text,
+            normalized_text=normalize_text(raw_text),
+            error="" if raw_text else "Empty transcription result.",
+            chunk_texts=chunk_texts,
+            chunk_count=len(chunks),
+            chunk_batch_size=GIGAAM_CHUNK_BATCH_SIZE,
+            chunk_inference_batches=inference_batches,
+        )
+
+
+class VibeVoiceBackend(BaseBackend):
+    def load(self) -> None:
+        self.torch, _ = import_torch_and_transformers()
+        try:
+            from transformers import AutoProcessor, VibeVoiceAsrForConditionalGeneration
+        except ImportError as exc:
+            raise BackendUnavailableError(
+                "Native VibeVoice ASR requires transformers>=5.3.0. Run `uv sync`."
+            ) from exc
+
+        self.device = resolve_torch_device(self.torch, self.options.device)
+        self.dtype = resolve_torch_dtype(self.torch, self.options.dtype, self.device)
+        self.processor = AutoProcessor.from_pretrained(self.config.model_id)
+        self.model = VibeVoiceAsrForConditionalGeneration.from_pretrained(
+            self.config.model_id,
+            dtype=self.dtype,
+            low_cpu_mem_usage=True,
+        )
+        self.model.to(self.device)
+        self.model.eval()
+        # The checkpoint sets both fields to 32768; keeping only max_new_tokens
+        # avoids an ambiguous GenerationMixin warning while preserving the ceiling.
+        self.model.generation_config.max_length = None
+
+    def unload(self) -> None:
+        torch_ref = self.torch
+        self.release_attrs("processor", "model", "device", "dtype", "torch")
+        cleanup_torch_runtime(torch_ref)
+
+    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
+        del language
+        inputs = self.processor.apply_transcription_request(
+            audio=str(audio_row.normalized_wav),
+        )
+        inputs = inputs.to(self.device, self.dtype)
+        prompt_tokens = inputs["input_ids"].shape[1]
+        max_new_tokens = resolve_generation_max_new_tokens(self.config, self.options)
+        with self.torch.inference_mode():
+            output_ids = self.model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                acoustic_tokenizer_chunk_size=VIBEVOICE_ACOUSTIC_TOKENIZER_CHUNK_SIZE,
+            )
+        generated_ids = output_ids[:, prompt_tokens:]
+        raw_text = first_decoded_text(
+            self.processor.decode(generated_ids, return_format="raw")
+        )
+        transcription = first_decoded_text(
+            self.processor.decode(generated_ids, return_format="transcription_only")
+        )
+        if not raw_text:
+            raw_text = transcription
+        return BackendResult(
+            status="ok" if transcription else "error",
+            raw_text=raw_text,
+            normalized_text=normalize_text(transcription),
+            error="" if transcription else "Empty transcription result.",
+        )
+
+
+class NemotronBackend(BaseBackend):
+    def load(self) -> None:
+        self.torch, _ = import_torch_and_transformers()
+        try:
+            from transformers import AutoProcessor, Nemotron3_5AsrForRNNT
+        except ImportError as exc:
+            raise BackendUnavailableError(
+                "Native Nemotron 3.5 ASR requires transformers>=5.13.0. Run `uv sync`."
+            ) from exc
+
+        self.device = resolve_torch_device(self.torch, self.options.device)
+        self.dtype = resolve_torch_dtype(self.torch, self.options.dtype, self.device)
+        self.processor = AutoProcessor.from_pretrained(self.config.model_id)
+        self.model = Nemotron3_5AsrForRNNT.from_pretrained(
+            self.config.model_id,
+            dtype=self.dtype,
+            low_cpu_mem_usage=True,
+        )
+        self.model.to(self.device)
+        self.model.eval()
+        compact_recurrent_weights(self.model)
+
+    def unload(self) -> None:
+        torch_ref = self.torch
+        self.release_attrs("processor", "model", "device", "dtype", "torch")
+        cleanup_torch_runtime(torch_ref)
+
+    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
+        waveform = load_wav_array(audio_row.normalized_wav)
+        target_language = language or "auto"
+        inputs = self.processor(
+            waveform,
+            sampling_rate=DEFAULT_SAMPLE_RATE,
+            language=target_language,
+            return_tensors="pt",
+        )
+        inputs = inputs.to(self.device, dtype=self.dtype)
+        with self.torch.inference_mode():
+            output = self.model.generate(
+                **inputs,
+                max_new_tokens=resolve_generation_max_new_tokens(self.config, self.options),
+                return_dict_in_generate=True,
+            )
+        raw_text = first_decoded_text(
+            self.processor.decode(output.sequences, skip_special_tokens=False)
+        )
+        transcription = first_decoded_text(
+            self.processor.decode(output.sequences, skip_special_tokens=True)
+        )
+        detected_language = language
+        if not detected_language:
+            language_match = re.search(r"<([a-z]{2}(?:-[A-Z]{2})?)>", raw_text)
+            if language_match:
+                detected_language = language_match.group(1)
+        return BackendResult(
+            status="ok" if transcription else "error",
+            raw_text=raw_text or transcription,
+            normalized_text=normalize_text(transcription),
+            error="" if transcription else "Empty transcription result.",
+            detected_language=detected_language,
+        )
+
+
+class ParakeetBackend(BaseBackend):
+    def load(self) -> None:
+        self.torch, _ = import_torch_and_transformers()
+        try:
+            from transformers import AutoProcessor, ParakeetForTDT
+        except ImportError as exc:
+            raise BackendUnavailableError(
+                "Native Parakeet TDT requires transformers>=5.14.0. Run `uv sync`."
+            ) from exc
+
+        self.device = resolve_torch_device(self.torch, self.options.device)
+        self.dtype = resolve_torch_dtype(self.torch, self.options.dtype, self.device)
+        self.processor = AutoProcessor.from_pretrained(self.config.model_id)
+        self.model = ParakeetForTDT.from_pretrained(
+            self.config.model_id,
+            dtype=self.dtype,
+            low_cpu_mem_usage=True,
+        )
+        self.model.to(self.device)
+        self.model.eval()
+        compact_recurrent_weights(self.model)
+
+    def unload(self) -> None:
+        torch_ref = self.torch
+        self.release_attrs("processor", "model", "device", "dtype", "torch")
+        cleanup_torch_runtime(torch_ref)
+
+    def decode_chunk(self, chunk: Any) -> str:
+        inputs = self.processor(
+            chunk,
+            sampling_rate=DEFAULT_SAMPLE_RATE,
+            return_tensors="pt",
+        )
+        inputs = inputs.to(self.device, dtype=self.dtype)
+        with self.torch.inference_mode():
+            output = self.model.generate(
+                **inputs,
+                max_new_tokens=resolve_generation_max_new_tokens(self.config, self.options),
+                return_dict_in_generate=True,
+            )
+        return first_decoded_text(
+            self.processor.decode(output.sequences, skip_special_tokens=True)
+        )
+
+    def transcribe(self, audio_row: NormalizedAudio, language: str | None) -> BackendResult:
+        del language
+        waveform = load_wav_array(audio_row.normalized_wav)
+        chunks = split_waveform_into_chunks(waveform, PARAKEET_CHUNK_SECONDS)
+        if not chunks:
+            raise RuntimeError("No audio chunks were produced for Parakeet.")
+        chunk_texts = [text for chunk in chunks if (text := self.decode_chunk(chunk))]
+        raw_text = " ".join(chunk_texts).strip()
+        return BackendResult(
+            status="ok" if raw_text else "error",
+            raw_text=raw_text,
+            normalized_text=normalize_text(raw_text),
+            error="" if raw_text else "Empty transcription result.",
+            chunk_texts=chunk_texts,
+            chunk_count=len(chunks),
+            chunk_batch_size=1,
+            chunk_inference_batches=len(chunks),
+        )
+
+
 def build_backend(config: ServiceModelConfig, options: ServiceOptions) -> BaseBackend:
     if config.key == "whisper":
         return WhisperBackend(config, options)
@@ -1205,6 +1596,14 @@ def build_backend(config: ServiceModelConfig, options: ServiceOptions) -> BaseBa
         return Gemma4Backend(config, options)
     if config.key == "qwen3_asr":
         return Qwen3ASRBackend(config, options)
+    if config.key == "gigaam":
+        return GigaAMBackend(config, options)
+    if config.key == "vibevoice":
+        return VibeVoiceBackend(config, options)
+    if config.key == "nemotron":
+        return NemotronBackend(config, options)
+    if config.key == "parakeet":
+        return ParakeetBackend(config, options)
     raise ValueError(f"Unsupported backend config: {config.key}")
 
 
@@ -1625,7 +2024,11 @@ def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: S
             print("- whisper_max_new_tokens: pipeline-managed per segment")
             continue
         config = SERVICE_MODEL_CONFIGS[model_key]
-        print(f"- {model_key}_max_new_tokens: {resolve_generation_max_new_tokens(config, options)}")
+        if config.max_new_tokens > 0:
+            ceiling = resolve_generation_max_new_tokens(config, options)
+            print(f"- {model_key}_max_new_tokens: {ceiling}")
+        else:
+            print(f"- {model_key}_max_new_tokens: not applicable")
     print(f"- ollama_base_url: {options.ollama_base_url}")
     print(f"- ollama_model: {options.ollama_model or 'not configured'}")
     print(f"- fuse_max_output_tokens ceiling: {options.fuse_max_output_tokens}")
