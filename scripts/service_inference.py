@@ -1993,6 +1993,47 @@ def write_summary(
     path.write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
 
 
+def build_service_run_metadata_extra(
+    *,
+    normalized_rows: list[NormalizedAudio],
+    model_runs: list[dict[str, Any]],
+    result_rows: list[dict[str, Any]],
+    fused_rows: list[dict[str, Any]],
+    normalized_audio_retained: bool,
+) -> dict[str, Any]:
+    asr_models: dict[tuple[str, str, str, str], dict[str, str]] = {}
+    for row in model_runs:
+        identity = {
+            "model_key": str(row.get("model_key", "") or ""),
+            "model_id": str(row.get("model_id", "") or ""),
+            "backend_kind": str(row.get("backend_kind", "") or ""),
+            "mode": str(row.get("mode", "") or ""),
+        }
+        key = tuple(
+            identity[field] for field in ("model_key", "model_id", "backend_kind", "mode")
+        )
+        asr_models[key] = identity
+
+    metadata_extra: dict[str, Any] = {
+        "normalized_audio_retained": normalized_audio_retained,
+        "audio_count": len(normalized_rows),
+        "model_run_count": len(model_runs),
+        "result_row_count": len(result_rows),
+        "fuse_row_count": len(fused_rows),
+        "asr_models": [asr_models[key] for key in sorted(asr_models)],
+    }
+    if fused_rows:
+        first_fused = fused_rows[0]
+        for key in ("fuse_prompt_sha256", "fuse_prompt_customized"):
+            if key in first_fused:
+                metadata_extra[key] = first_fused[key]
+        if str(first_fused.get("model_id", "") or "").strip():
+            metadata_extra["fuse_model_id"] = first_fused["model_id"]
+        if str(first_fused.get("model_backend", "") or "").strip():
+            metadata_extra["fuse_model_backend"] = first_fused["model_backend"]
+    return metadata_extra
+
+
 def write_service_outputs(output_dir: Path, outputs: ServiceRunOutputs) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     normalized_manifest_rows = [
@@ -2019,17 +2060,13 @@ def write_service_outputs(output_dir: Path, outputs: ServiceRunOutputs) -> None:
         fused_rows,
         normalized_audio_retained=outputs.normalized_audio_retained,
     )
-    metadata_extra: dict[str, Any] = {
-        "normalized_audio_retained": outputs.normalized_audio_retained,
-        "audio_count": len(outputs.normalized_rows),
-        "model_run_count": len(outputs.model_runs),
-        "result_row_count": len(outputs.result_rows),
-        "fuse_row_count": len(outputs.fused_rows),
-    }
-    if fused_rows:
-        for key in ("fuse_prompt_sha256", "fuse_prompt_customized"):
-            if key in fused_rows[0]:
-                metadata_extra[key] = fused_rows[0][key]
+    metadata_extra = build_service_run_metadata_extra(
+        normalized_rows=outputs.normalized_rows,
+        model_runs=model_runs,
+        result_rows=result_rows,
+        fused_rows=fused_rows,
+        normalized_audio_retained=outputs.normalized_audio_retained,
+    )
     artifact_metadata.write_run_metadata(
         output_dir,
         artifact_kind="service_run",

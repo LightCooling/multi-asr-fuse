@@ -420,7 +420,7 @@ def test_run_fuse_stage_records_generation_overrides_in_debug_payload(tmp_path, 
     row = fp.run_fuse_stage([sample_audio_row()], sample_result_rows(), config)[0]
 
     assert row["status"] == "ok"
-    assert row["pipeline_version"] == "0.2.0"
+    assert row["pipeline_version"] == "0.2.1"
     assert row["fuse_prompt_version"] == "0.2.0"
     assert row["model_id"] == "gemma4:26b"
     assert row["model_backend"] == "ollama"
@@ -428,7 +428,7 @@ def test_run_fuse_stage_records_generation_overrides_in_debug_payload(tmp_path, 
     assert row["fuse_prompt_customized"] is False
     assert row["normalized_wav"] is None
     debug_payload = debug_payload_for(row)
-    assert debug_payload["pipeline_version"] == "0.2.0"
+    assert debug_payload["pipeline_version"] == "0.2.1"
     assert debug_payload["fuse_prompt_version"] == "0.2.0"
     assert debug_payload["normalized_wav"] is None
     assert debug_payload["prompt_config"]["sha256"] == row["fuse_prompt_sha256"]

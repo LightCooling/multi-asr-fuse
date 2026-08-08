@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.1 - 2026-08-08
+
+- Added an audited, backed-up provenance backfill for legacy worker JSON artifacts.
+- Restored batch-scoped model timing and fuse debug data into historical job directories.
+- Recorded concrete ASR and Ollama model identities in run metadata.
+
 ## 0.2.0 - 2026-08-08
 
 - Added native service backends, model-sweep batching, and consensus-driven transcript fusion.

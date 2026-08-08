@@ -10,7 +10,7 @@ def test_release_version_sources_stay_in_sync():
     match = re.search(r'(?m)^version = "([^"]+)"$', pyproject_text)
 
     assert match is not None
-    assert artifact_metadata.PIPELINE_VERSION == "0.2.0"
+    assert artifact_metadata.PIPELINE_VERSION == "0.2.1"
     assert match.group(1) == artifact_metadata.PIPELINE_VERSION
     assert artifact_metadata.FUSE_PROMPT_VERSION == "0.2.0"
 

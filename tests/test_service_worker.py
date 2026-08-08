@@ -299,7 +299,7 @@ def test_note_writer_replaces_legacy_and_current_blocks(tmp_path):
     assert "Исправленная полная версия." in second_text
     assert second_text.count("multi-asr-fuse-entry") == 2
     assert second_text.count("multi-asr-fuse-version") == 1
-    assert "pipeline=0.2.0; fuse-prompt=0.2.0" in second_text
+    assert "pipeline=0.2.1; fuse-prompt=0.2.0" in second_text
 
 
 def test_initialize_db_migrates_legacy_jobs_to_010_defaults(tmp_path):
@@ -333,6 +333,48 @@ def test_initialize_db_migrates_legacy_jobs_to_010_defaults(tmp_path):
     assert row["fuse_prompt_version"] == "0.1.0"
 
 
+def test_initialize_db_reconciles_versions_from_existing_job_metadata(tmp_path):
+    output_dir = tmp_path / "jobs" / "000001__legacy"
+    output_dir.mkdir(parents=True)
+    (output_dir / "run_metadata.json").write_text(
+        json.dumps(
+            {
+                "pipeline_version": "0.2.0",
+                "fuse_prompt_version": "0.2.0",
+            }
+        ),
+        encoding="utf-8",
+    )
+    connection = service_worker.connect_db(tmp_path / "queue.sqlite3")
+    service_worker.initialize_db(connection)
+    connection.execute(
+        """
+        INSERT INTO jobs (
+            source_path, source_filename, content_hash, discovered_at, updated_at,
+            status, output_dir, pipeline_version, fuse_prompt_version
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "/audio/versioned.ogg",
+            "versioned.ogg",
+            "abc",
+            "old",
+            "old",
+            "completed",
+            str(output_dir),
+            "0.1.0",
+            "0.1.0",
+        ),
+    )
+    connection.commit()
+
+    service_worker.initialize_db(connection)
+
+    row = connection.execute("SELECT * FROM jobs").fetchone()
+    assert row["pipeline_version"] == "0.2.0"
+    assert row["fuse_prompt_version"] == "0.2.0"
+
+
 def test_successful_batch_is_folded_into_self_contained_job(tmp_path, monkeypatch):
     source_audio = tmp_path / "data" / "20260420_133000.ogg"
     source_audio.parent.mkdir(parents=True, exist_ok=True)
@@ -353,14 +395,24 @@ def test_successful_batch_is_folded_into_self_contained_job(tmp_path, monkeypatc
         debug_path.write_text('{"artifact_kind":"fuse_debug"}\n', encoding="utf-8")
         return svc.ServiceRunOutputs(
             normalized_rows=[],
-            model_runs=[{"model_key": "whisper", "audio_count": 1}],
+            model_runs=[
+                {
+                    "model_key": "whisper",
+                    "model_id": "openai/whisper-large-v3-turbo",
+                    "backend_kind": "transformers_whisper",
+                    "mode": "full_length",
+                    "audio_count": 1,
+                }
+            ],
             result_rows=[],
             fused_rows=[
                 {
-                    "pipeline_version": "0.2.0",
+                    "pipeline_version": "0.2.1",
                     "fuse_prompt_version": "0.2.0",
                     "fuse_prompt_sha256": "a" * 64,
                     "fuse_prompt_customized": False,
+                    "model_id": "gemma4:26b",
+                    "model_backend": "ollama",
                     "audio_file": str(source_audio),
                     "status": "ok",
                     "retryable": False,
@@ -392,11 +444,16 @@ def test_successful_batch_is_folded_into_self_contained_job(tmp_path, monkeypatc
     note_text = Path(refreshed["note_path"]).read_text(encoding="utf-8")
 
     assert refreshed["status"] == "completed"
-    assert refreshed["pipeline_version"] == "0.2.0"
+    assert refreshed["pipeline_version"] == "0.2.1"
     assert refreshed["fuse_prompt_version"] == "0.2.0"
     assert copied_debug.exists()
     assert run_metadata["artifact_kind"] == "worker_job"
     assert run_metadata["fuse_prompt_sha256"] == "a" * 64
-    assert "pipeline=0.2.0; fuse-prompt=0.2.0" in note_text
+    assert run_metadata["normalized_audio_retained"] is False
+    assert run_metadata["model_run_count"] == 1
+    assert run_metadata["asr_models"][0]["model_id"] == "openai/whisper-large-v3-turbo"
+    assert run_metadata["fuse_model_id"] == "gemma4:26b"
+    assert run_metadata["fuse_model_backend"] == "ollama"
+    assert "pipeline=0.2.1; fuse-prompt=0.2.0" in note_text
     assert len(observed_batch_dirs) == 1
     assert not observed_batch_dirs[0].exists()

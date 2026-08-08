@@ -656,12 +656,15 @@ def test_write_service_outputs_records_versions_without_retaining_wav(tmp_path):
     run_metadata = json.loads((output_dir / "run_metadata.json").read_text(encoding="utf-8"))
     summary = (output_dir / "summary.md").read_text(encoding="utf-8")
 
-    assert manifest_row["pipeline_version"] == "0.2.0"
+    assert manifest_row["pipeline_version"] == "0.2.1"
     assert manifest_row["normalized_wav"] is None
     assert manifest_row["normalized_audio_retained"] is False
-    assert run_metadata["pipeline_version"] == "0.2.0"
+    assert run_metadata["pipeline_version"] == "0.2.1"
     assert run_metadata["normalized_audio_retained"] is False
-    assert "Pipeline version: 0.2.0" in summary
+    assert run_metadata["audio_count"] == 1
+    assert run_metadata["model_run_count"] == 0
+    assert run_metadata["asr_models"] == []
+    assert "Pipeline version: 0.2.1" in summary
     assert not (output_dir / "normalized_audio").exists()
 
 

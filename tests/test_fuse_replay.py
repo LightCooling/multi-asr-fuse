@@ -131,7 +131,7 @@ def test_replay_cli_supports_legacy_debug_artifact(tmp_path, monkeypatch):
     assert fused_rows[0]["status"] == "ok"
     assert fused_rows[0]["normalized_text"] == "Итог из legacy replay."
     assert fused_rows[0]["classification_reason"] == "success"
-    assert fused_rows[0]["pipeline_version"] == "0.2.0"
+    assert fused_rows[0]["pipeline_version"] == "0.2.1"
     assert fused_rows[0]["fuse_prompt_version"] == "0.2.0"
     assert fused_rows[0]["normalized_wav"] is None
     debug_path = Path(fused_rows[0]["debug_artifact"])
@@ -211,7 +211,7 @@ def test_replay_cli_applies_generation_and_prompt_overrides(tmp_path, monkeypatc
     assert replay_input["replay_config"]["ollama_temperature"] == 0.3
     assert replay_input["replay_config"]["ollama_top_p"] == 0.95
     assert replay_input["replay_config"]["ollama_top_k"] == 64
-    assert replay_input["pipeline_version"] == "0.2.0"
+    assert replay_input["pipeline_version"] == "0.2.1"
     assert replay_input["source_pipeline_version"] == "0.1.0"
     assert replay_input["replay_config"]["fuse_prompt_customized"] is True
 

@@ -33,7 +33,7 @@ def test_batch_fused_jsonl_records_pipeline_and_prompt_versions(tmp_path):
     batch.write_jsonl(path, [{"audio_file": "data/test.ogg", "text": "Готово."}])
 
     row = json.loads(path.read_text(encoding="utf-8"))
-    assert row["pipeline_version"] == "0.2.0"
+    assert row["pipeline_version"] == "0.2.1"
     assert row["fuse_prompt_version"] == "0.2.0"
     assert row["fuse_prompt_sha256"] == batch.DEFAULT_BATCH_FUSE_PROMPT_SHA256
     assert (

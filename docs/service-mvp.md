@@ -52,6 +52,6 @@ transcript block. Parser/debug behavior is intentionally strict:
 ## Version Provenance
 
 Application and fuse-prompt versions are tracked independently. New machine artifacts include
-`pipeline_version=0.2.0`; fuse artifacts also include `fuse_prompt_version=0.2.0` and a prompt
+`pipeline_version=0.2.1`; fuse artifacts also include `fuse_prompt_version=0.2.0` and a prompt
 configuration SHA-256. Missing values in old artifacts resolve to `0.1.0`. The debug-only integer
 `artifact_version` continues to version its JSON schema and is not a release number.

@@ -242,7 +242,7 @@ journalctl -u "multi-asr-fuse-worker@$USER.service" -f
 
 ## Versioning
 
-The initial stable release is `0.1.0`; the current release is `0.2.0`. `VERSION` is the runtime
+The initial stable release is `0.1.0`; the current release is `0.2.1`. `VERSION` is the runtime
 source and must stay in sync with `pyproject.toml`. The default fuse prompt has its own independent
 semantic version, currently `0.2.0`, because prompt changes can alter transcripts without changing
 an artifact schema. Use a prompt patch release for wording-only corrections, a minor release for
@@ -254,6 +254,23 @@ New benchmark, service, worker-job, replay, judge, and OpenRouter output directo
 record the two semantic versions in an invisible HTML comment. Readers treat missing version
 fields in historical artifacts as `0.1.0` without rewriting those files. The integer
 `artifact_version` in fuse debug JSON is a separate schema version.
+
+Legacy worker trees can be audited and normalized without rerunning inference. The command is
+read-only by default; `--write` atomically replaces JSON artifacts, first copies every original
+file into a timestamped backup tree, restores job-level model-run/debug provenance from the
+matching batch, and records before/after SHA-256 values in a migration manifest:
+
+```bash
+uv run python scripts/backfill_worker_provenance.py /path/to/service-state \
+  --ollama-model gemma4:26b
+
+uv run python scripts/backfill_worker_provenance.py /path/to/service-state \
+  --ollama-model gemma4:26b \
+  --write
+```
+
+The backfill preserves recorded `0.2.0` metadata, assigns the documented `0.1.0` defaults only
+where versions are absent, and never deletes normalized audio or incomplete batch directories.
 
 ## Outputs
 

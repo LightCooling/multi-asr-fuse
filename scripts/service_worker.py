@@ -322,6 +322,46 @@ def connect_db(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def reconcile_job_versions_from_artifacts(connection: sqlite3.Connection) -> int:
+    updates: list[tuple[str, str, int]] = []
+    for row in connection.execute(
+        "SELECT id, output_dir FROM jobs WHERE output_dir != ''"
+    ).fetchall():
+        output_dir = Path(str(row["output_dir"]))
+        metadata_path = output_dir / "run_metadata.json"
+        payload: dict[str, Any] = {}
+        try:
+            if metadata_path.is_file():
+                loaded = json.loads(metadata_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    payload = loaded
+            if not payload:
+                fused_rows = read_jsonl(output_dir / "fused_results.jsonl")
+                if fused_rows:
+                    payload = fused_rows[0]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            continue
+        if not payload:
+            continue
+        updates.append(
+            (
+                artifact_metadata.resolve_pipeline_version(payload),
+                artifact_metadata.resolve_fuse_prompt_version(payload),
+                int(row["id"]),
+            )
+        )
+    if updates:
+        connection.executemany(
+            """
+            UPDATE jobs
+            SET pipeline_version = ?, fuse_prompt_version = ?
+            WHERE id = ?
+            """,
+            updates,
+        )
+    return len(updates)
+
+
 def initialize_db(connection: sqlite3.Connection) -> None:
     connection.executescript(
         """
@@ -357,6 +397,7 @@ def initialize_db(connection: sqlite3.Connection) -> None:
         connection.execute(
             "ALTER TABLE jobs ADD COLUMN fuse_prompt_version TEXT NOT NULL DEFAULT '0.1.0'"
         )
+    reconcile_job_versions_from_artifacts(connection)
     connection.commit()
 
 
@@ -1025,16 +1066,19 @@ def process_job_batch(
         try:
             materialize_job_debug_artifacts(job_outputs, output_dir)
             svc.write_service_outputs(output_dir, job_outputs)
-            metadata_extra: dict[str, Any] = {
+            metadata_extra = svc.build_service_run_metadata_extra(
+                normalized_rows=job_outputs.normalized_rows,
+                model_runs=job_outputs.model_runs,
+                result_rows=job_outputs.result_rows,
+                fused_rows=job_outputs.fused_rows,
+                normalized_audio_retained=job_outputs.normalized_audio_retained,
+            )
+            metadata_extra.update({
                 "job_id": int(job["id"]),
                 "source_audio": svc.path_to_record_string(source_path),
                 "source_content_sha256": str(job["content_hash"]),
                 "source_batch": batch_output_dir.name,
-            }
-            if fused_row:
-                for key in ("fuse_prompt_sha256", "fuse_prompt_customized"):
-                    if key in fused_row:
-                        metadata_extra[key] = fused_row[key]
+            })
             artifact_metadata.write_run_metadata(
                 output_dir,
                 artifact_kind="worker_job",
