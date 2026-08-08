@@ -91,3 +91,13 @@ def test_model_score_aggregates_include_quality_and_timing(tmp_path):
 
     assert "avg_usefulness_for_fusion" in (tmp_path / "model_scores.csv").read_text(encoding="utf-8")
     assert "offline judge hints" in (tmp_path / "model_decisions.md").read_text(encoding="utf-8")
+
+
+def test_judge_reader_defaults_unversioned_fuse_rows_to_010(tmp_path):
+    path = tmp_path / "fused_results.jsonl"
+    write_jsonl(path, [{"model_key": "fuse", "status": "ok"}])
+
+    row = service_judge.read_jsonl(path)[0]
+
+    assert row["pipeline_version"] == "0.1.0"
+    assert row["fuse_prompt_version"] == "0.1.0"

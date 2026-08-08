@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -633,3 +634,74 @@ def test_gemma_prompt_history_uses_sequential_mode(tmp_path, monkeypatch):
 
     assert transcribed == [Path("data/a.ogg"), Path("data/b.ogg")]
     assert [row.raw_text for row in results] == ["a.ogg", "b.ogg"]
+
+
+def test_write_service_outputs_records_versions_without_retaining_wav(tmp_path):
+    source_audio = tmp_path / "source.ogg"
+    transient_wav = tmp_path / "already-removed" / "source.wav"
+    outputs = svc.ServiceRunOutputs(
+        normalized_rows=[svc.NormalizedAudio(source_audio, transient_wav, 12.5, 0.25)],
+        model_runs=[],
+        result_rows=[],
+        fused_rows=[],
+        normalized_audio_retained=False,
+    )
+
+    output_dir = tmp_path / "output"
+    svc.write_service_outputs(output_dir, outputs)
+
+    manifest_row = json.loads(
+        (output_dir / "normalized_manifest.jsonl").read_text(encoding="utf-8")
+    )
+    run_metadata = json.loads((output_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    summary = (output_dir / "summary.md").read_text(encoding="utf-8")
+
+    assert manifest_row["pipeline_version"] == "0.2.0"
+    assert manifest_row["normalized_wav"] is None
+    assert manifest_row["normalized_audio_retained"] is False
+    assert run_metadata["pipeline_version"] == "0.2.0"
+    assert run_metadata["normalized_audio_retained"] is False
+    assert "Pipeline version: 0.2.0" in summary
+    assert not (output_dir / "normalized_audio").exists()
+
+
+def test_service_pipeline_cleans_temporary_normalized_audio(tmp_path, monkeypatch):
+    source_audio = tmp_path / "source.ogg"
+    source_audio.write_bytes(b"audio")
+    options = svc.ServiceOptions(
+        **{
+            **make_options(tmp_path).__dict__,
+            "require_fuse": False,
+            "keep_normalized_audio": False,
+        }
+    )
+    created_wavs: list[Path] = []
+
+    def fake_prepare(audio_files, *, output_dir, sample_rate, force):
+        assert audio_files == [source_audio]
+        assert sample_rate == svc.DEFAULT_SAMPLE_RATE
+        assert force is True
+        normalized_wav = output_dir / "normalized_audio" / "source.wav"
+        normalized_wav.parent.mkdir(parents=True, exist_ok=True)
+        normalized_wav.write_bytes(b"wav")
+        created_wavs.append(normalized_wav)
+        return [svc.NormalizedAudio(source_audio, normalized_wav, 1.0, 0.1)]
+
+    monkeypatch.setattr(svc, "prepare_normalized_audio", fake_prepare)
+    monkeypatch.setattr(
+        svc,
+        "run_model_sweep",
+        lambda config, audio_rows, options, *, language: (
+            {"model_key": config.key},
+            [],
+        ),
+    )
+    monkeypatch.setattr(svc, "best_effort_global_cuda_cleanup", lambda: None)
+    monkeypatch.setattr(svc, "run_fuse_stage", lambda audio_rows, result_rows, options: [])
+
+    outputs = svc.run_service_pipeline([source_audio], ["whisper"], options)
+
+    assert outputs.normalized_audio_retained is False
+    assert len(created_wavs) == 1
+    assert not created_wavs[0].exists()
+    assert not (options.output_dir / "normalized_audio").exists()

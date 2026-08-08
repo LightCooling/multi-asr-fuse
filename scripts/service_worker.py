@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -17,6 +18,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import artifact_metadata
 import service_inference as svc
 from ollama_client import DEFAULT_OLLAMA_BASE_URL
 
@@ -78,6 +80,11 @@ def env_list(name: str, default: list[str]) -> list[str]:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument(
         "--inbox-dir",
         type=Path,
@@ -274,6 +281,12 @@ def parse_args() -> argparse.Namespace:
         help="How many queued jobs to process in one model-sweep batch. 0 means all currently pending jobs.",
     )
     parser.add_argument(
+        "--keep-batch-artifacts",
+        action=argparse.BooleanOptionalAction,
+        default=env_bool("KEEP_BATCH_ARTIFACTS", False),
+        help="Keep successful batch workspaces in addition to self-contained per-job artifacts.",
+    )
+    parser.add_argument(
         "--max-attempts",
         type=int,
         default=env_int("MAX_ATTEMPTS", 5),
@@ -324,6 +337,8 @@ def initialize_db(connection: sqlite3.Connection) -> None:
             last_error TEXT NOT NULL DEFAULT '',
             output_dir TEXT NOT NULL DEFAULT '',
             note_path TEXT NOT NULL DEFAULT '',
+            pipeline_version TEXT NOT NULL DEFAULT '0.1.0',
+            fuse_prompt_version TEXT NOT NULL DEFAULT '0.1.0',
             UNIQUE(source_path, content_hash)
         );
 
@@ -331,6 +346,17 @@ def initialize_db(connection: sqlite3.Connection) -> None:
         ON jobs(status, discovered_at, id);
         """
     )
+    existing_columns = {
+        str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
+    }
+    if "pipeline_version" not in existing_columns:
+        connection.execute(
+            "ALTER TABLE jobs ADD COLUMN pipeline_version TEXT NOT NULL DEFAULT '0.1.0'"
+        )
+    if "fuse_prompt_version" not in existing_columns:
+        connection.execute(
+            "ALTER TABLE jobs ADD COLUMN fuse_prompt_version TEXT NOT NULL DEFAULT '0.1.0'"
+        )
     connection.commit()
 
 
@@ -439,9 +465,11 @@ def insert_job_snapshot(
             content_hash,
             discovered_at,
             updated_at,
-            status
+            status,
+            pipeline_version,
+            fuse_prompt_version
         )
-        VALUES (?, ?, ?, ?, ?, 'pending')
+        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
         """,
         (
             str(audio_path),
@@ -449,6 +477,8 @@ def insert_job_snapshot(
             content_hash,
             timestamp,
             timestamp,
+            artifact_metadata.PIPELINE_VERSION,
+            artifact_metadata.FUSE_PROMPT_VERSION,
         ),
     )
     if cursor.rowcount:
@@ -539,6 +569,7 @@ def build_service_options(args: argparse.Namespace, output_dir: Path) -> svc.Ser
         fuse_max_output_tokens=max(1, int(args.fuse_max_output_tokens)),
         fuse_debug=args.fuse_debug,
         require_fuse=True,
+        keep_normalized_audio=False,
     )
 
 
@@ -569,10 +600,20 @@ def claim_pending_jobs(
         UPDATE jobs
         SET status = 'processing',
             attempts = attempts + 1,
-            updated_at = ?
+            updated_at = ?,
+            pipeline_version = ?,
+            fuse_prompt_version = ?
         WHERE id = ?
         """,
-        [(timestamp, row["id"]) for row in rows],
+        [
+            (
+                timestamp,
+                artifact_metadata.PIPELINE_VERSION,
+                artifact_metadata.FUSE_PROMPT_VERSION,
+                row["id"],
+            )
+            for row in rows
+        ],
     )
     connection.commit()
 
@@ -605,7 +646,9 @@ def update_job_status(
             last_error = ?,
             output_dir = ?,
             note_path = ?,
-            updated_at = ?
+            updated_at = ?,
+            pipeline_version = ?,
+            fuse_prompt_version = ?
         WHERE id = ?
         """,
         (
@@ -614,6 +657,8 @@ def update_job_status(
             "" if output_dir is None else str(output_dir),
             "" if note_path is None else str(note_path),
             now_iso(),
+            artifact_metadata.PIPELINE_VERSION,
+            artifact_metadata.FUSE_PROMPT_VERSION,
             job_id,
         ),
     )
@@ -673,6 +718,9 @@ def write_note_entry(
     source_path: Path,
     transcript: str,
     job: sqlite3.Row,
+    *,
+    pipeline_version: str = artifact_metadata.PIPELINE_VERSION,
+    fuse_prompt_version: str = artifact_metadata.FUSE_PROMPT_VERSION,
 ) -> Path:
     recorded_at = resolve_recorded_datetime(source_path)
     note_day = note_day_for(recorded_at)
@@ -685,6 +733,10 @@ def write_note_entry(
     end_marker = f"<!-- {marker}:end -->"
     entry_lines = [
         begin_marker,
+        (
+            "<!-- multi-asr-fuse-version: "
+            f"pipeline={pipeline_version}; fuse-prompt={fuse_prompt_version} -->"
+        ),
         f"## {recorded_at.strftime('%H:%M:%S')} — {source_path.name}",
         "",
         transcript.strip(),
@@ -721,6 +773,41 @@ def build_batch_output_dir(base_output_dir: Path, jobs: list[sqlite3.Row]) -> Pa
     return base_output_dir / "batches" / f"{timestamp}__{first_id:06d}-{last_id:06d}__{len(jobs):03d}"
 
 
+def materialize_job_debug_artifacts(
+    outputs: svc.ServiceRunOutputs,
+    output_dir: Path,
+) -> None:
+    """Copy batch-owned fuse debug files into the self-contained job directory."""
+
+    for row in outputs.fused_rows:
+        path_value = str(row.get("debug_artifact", "") or "").strip()
+        if not path_value:
+            continue
+        source_path = path_from_record_string(path_value)
+        if not source_path.is_file():
+            raise FileNotFoundError(f"Fuse debug artifact is missing: {source_path}")
+        destination = output_dir / "fuse_debug" / source_path.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if source_path.resolve() != destination.resolve():
+            shutil.copy2(source_path, destination)
+        row["debug_artifact"] = svc.path_to_record_string(destination)
+
+
+def remove_successful_batch_output(base_output_dir: Path, batch_output_dir: Path) -> None:
+    """Remove one validated successful batch workspace, never the batches root itself."""
+
+    batches_root = (base_output_dir / "batches").resolve()
+    target = batch_output_dir.resolve()
+    try:
+        relative_target = target.relative_to(batches_root)
+    except ValueError as exc:
+        raise ValueError(f"Refusing to remove batch directory outside {batches_root}: {target}") from exc
+    if not relative_target.parts:
+        raise ValueError(f"Refusing to remove the batches root: {target}")
+    if target.exists():
+        shutil.rmtree(target)
+
+
 def filter_outputs_for_audio(
     outputs: svc.ServiceRunOutputs,
     source_path: Path,
@@ -731,11 +818,20 @@ def filter_outputs_for_audio(
     fused_rows = [row for row in outputs.fused_rows if row.get("audio_file") == audio_key]
     if not fused_rows and len(outputs.fused_rows) == 1 and "audio_file" not in outputs.fused_rows[0]:
         fused_rows = list(outputs.fused_rows)
+    model_runs = [
+        {
+            **row,
+            "measurement_scope": "worker_batch",
+            "selected_audio_file": audio_key,
+        }
+        for row in outputs.model_runs
+    ]
     return svc.ServiceRunOutputs(
         normalized_rows=normalized_rows,
-        model_runs=[],
+        model_runs=model_runs,
         result_rows=result_rows,
         fused_rows=fused_rows,
+        normalized_audio_retained=outputs.normalized_audio_retained,
     )
 
 
@@ -747,7 +843,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
         for line in handle:
             stripped = line.strip()
             if stripped:
-                rows.append(json.loads(stripped))
+                rows.append(
+                    artifact_metadata.apply_legacy_defaults(
+                        json.loads(stripped),
+                        include_fuse_prompt=path.name == "fused_results.jsonl",
+                    )
+                )
     return rows
 
 
@@ -757,20 +858,32 @@ def path_from_record_string(value: str) -> Path:
 
 
 def read_service_outputs(output_dir: Path) -> svc.ServiceRunOutputs:
-    normalized_rows = [
-        svc.NormalizedAudio(
-            source_audio=path_from_record_string(str(row["audio_file"])),
-            normalized_wav=path_from_record_string(str(row["normalized_wav"])),
-            duration_sec=row.get("audio_duration_sec"),
-            normalization_sec=float(row.get("normalization_sec") or 0.0),
+    manifest_rows = read_jsonl(output_dir / "normalized_manifest.jsonl")
+    normalized_rows: list[svc.NormalizedAudio] = []
+    for row in manifest_rows:
+        source_audio = path_from_record_string(str(row["audio_file"]))
+        normalized_wav_value = str(row.get("normalized_wav", "") or "").strip()
+        normalized_rows.append(
+            svc.NormalizedAudio(
+                source_audio=source_audio,
+                normalized_wav=(
+                    path_from_record_string(normalized_wav_value)
+                    if normalized_wav_value
+                    else source_audio
+                ),
+                duration_sec=row.get("audio_duration_sec"),
+                normalization_sec=float(row.get("normalization_sec") or 0.0),
+            )
         )
-        for row in read_jsonl(output_dir / "normalized_manifest.jsonl")
-    ]
+    normalized_audio_retained = bool(manifest_rows) and all(
+        bool(row.get("normalized_audio_retained", True)) for row in manifest_rows
+    )
     return svc.ServiceRunOutputs(
         normalized_rows=normalized_rows,
         model_runs=read_jsonl(output_dir / "model_runs.jsonl"),
         result_rows=read_jsonl(output_dir / "raw_results.jsonl"),
         fused_rows=read_jsonl(output_dir / "fused_results.jsonl"),
+        normalized_audio_retained=normalized_audio_retained,
     )
 
 
@@ -902,6 +1015,7 @@ def process_job_batch(
         flush=True,
     )
 
+    all_job_artifacts_written = True
     for job in existing_jobs:
         source_path = Path(job["source_path"])
         output_dir = build_job_output_dir(args.output_dir, job)
@@ -909,8 +1023,26 @@ def process_job_batch(
         fused_row = job_outputs.fused_rows[0] if job_outputs.fused_rows else None
 
         try:
+            materialize_job_debug_artifacts(job_outputs, output_dir)
             svc.write_service_outputs(output_dir, job_outputs)
+            metadata_extra: dict[str, Any] = {
+                "job_id": int(job["id"]),
+                "source_audio": svc.path_to_record_string(source_path),
+                "source_content_sha256": str(job["content_hash"]),
+                "source_batch": batch_output_dir.name,
+            }
+            if fused_row:
+                for key in ("fuse_prompt_sha256", "fuse_prompt_customized"):
+                    if key in fused_row:
+                        metadata_extra[key] = fused_row[key]
+            artifact_metadata.write_run_metadata(
+                output_dir,
+                artifact_kind="worker_job",
+                include_fuse_prompt=bool(fused_row),
+                extra=metadata_extra,
+            )
         except Exception as exc:
+            all_job_artifacts_written = False
             update_job_status(
                 connection,
                 job["id"],
@@ -922,6 +1054,7 @@ def process_job_batch(
             continue
 
         if fused_row is None:
+            all_job_artifacts_written = False
             update_job_status(
                 connection,
                 job["id"],
@@ -992,7 +1125,14 @@ def process_job_batch(
             continue
 
         try:
-            note_path = write_note_entry(args.notes_dir, source_path, transcript, job)
+            note_path = write_note_entry(
+                args.notes_dir,
+                source_path,
+                transcript,
+                job,
+                pipeline_version=artifact_metadata.resolve_pipeline_version(fused_row),
+                fuse_prompt_version=artifact_metadata.resolve_fuse_prompt_version(fused_row),
+            )
         except OSError as exc:
             update_job_status(
                 connection,
@@ -1015,6 +1155,16 @@ def process_job_batch(
             f"[worker] completed {source_path} -> note {note_path} ; artifacts {output_dir}",
             flush=True,
         )
+
+    if all_job_artifacts_written and not getattr(args, "keep_batch_artifacts", False):
+        try:
+            remove_successful_batch_output(args.output_dir, batch_output_dir)
+        except (OSError, ValueError) as exc:
+            print(
+                f"Warning: failed to remove successful batch workspace {batch_output_dir}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 def create_observer(candidate_queue: queue.Queue[Path], inbox_dir: Path) -> Any:

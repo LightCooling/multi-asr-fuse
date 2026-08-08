@@ -5,7 +5,7 @@
 ## What It Does
 
 - Benchmarks multiple local ASR candidates on audio under `data/`.
-- Runs service-style inference with one normalized audio artifact reused across backends.
+- Runs service-style inference with one temporary normalized audio artifact reused across backends.
 - Uses a model sweep: load one backend, process the pending batch, unload it, then move on.
 - Runs mandatory transcript fusion through a native Ollama model when service mode is used.
 - Writes daily Markdown notes with a local 05:00 day boundary.
@@ -35,6 +35,7 @@ default worker cost:
 - `scripts/fuse_pipeline.py` - native Ollama fusion engine and debug artifact writer
 - `scripts/fuse_replay.py` - replay saved fuse fixtures without rerunning ASR
 - `scripts/service_judge.py` - optional offline judge for ASR usefulness and cost review
+- `VERSION`, `CHANGELOG.md` - release number and release history
 - `deploy/systemd/` - user and system service examples
 - `docs/` - service design, optimization notes, roadmap, and model candidate notes
 - `tests/` - regression coverage
@@ -136,6 +137,10 @@ export ASR_FUSE_OLLAMA_MODEL=gemma4:26b
 .venv/bin/python scripts/service_inference.py --require-fuse
 ```
 
+Normalized WAV files are working data and are removed after the run by default. The original
+recording remains the durable audio source. Pass `--keep-normalized-audio` only when a persistent
+normalization cache is useful for an experiment.
+
 Gemma 4 chunk inference batches 30-second chunks by default:
 
 ```bash
@@ -204,6 +209,11 @@ The worker waits for files to settle before enqueueing. Defaults are conservativ
 
 If the same source path changes after a partial file was processed, the older job is marked `superseded` and the note block for that source path is replaced by the latest completed transcript.
 
+`jobs/` is the durable per-recording artifact collection. A successful model-sweep batch is only
+a workspace: its fuse debug file and batch timing rows are folded into each affected job, then the
+batch directory is removed. Batch-level failures remain available for diagnosis. Set
+`ASR_FUSE_KEEP_BATCH_ARTIFACTS=1` or pass `--keep-batch-artifacts` to retain successful batches too.
+
 ## systemd
 
 User service:
@@ -230,12 +240,27 @@ sudo systemctl enable --now "multi-asr-fuse-worker@$USER.service"
 journalctl -u "multi-asr-fuse-worker@$USER.service" -f
 ```
 
+## Versioning
+
+The initial stable release is `0.1.0`; the current release is `0.2.0`. `VERSION` is the runtime
+source and must stay in sync with `pyproject.toml`. The default fuse prompt has its own independent
+semantic version, currently `0.2.0`, because prompt changes can alter transcripts without changing
+an artifact schema. Use a prompt patch release for wording-only corrections, a minor release for
+new decision rules or source profiles, and a major release for an incompatible input/output contract.
+
+New benchmark, service, worker-job, replay, judge, and OpenRouter output directories contain
+`run_metadata.json`. Machine-readable rows carry `pipeline_version`; fuse rows and debug artifacts also carry
+`fuse_prompt_version`, `fuse_prompt_sha256`, and whether the prompt was customized. Daily notes
+record the two semantic versions in an invisible HTML comment. Readers treat missing version
+fields in historical artifacts as `0.1.0` without rewriting those files. The integer
+`artifact_version` in fuse debug JSON is a separate schema version.
+
 ## Outputs
 
 - `output/raw_results.jsonl`, `review_table.csv`, `summary.md` - benchmark artifacts
 - `output/openrouter/` - one-file online STT responses and Markdown comparison
-- `output/service_inference/` - normalized audio, model runs, raw ASR, fused transcripts, fuse debug
-- `output/service_worker/` - SQLite queue, per-batch artifacts, per-job artifacts
+- `output/service_inference/` - run metadata, normalization manifest, model runs, raw ASR, fused transcripts, fuse debug; normalized WAV is temporary by default
+- `output/service_worker/` - SQLite queue and durable per-job artifacts; successful batch workspaces are temporary by default
 - `output/service_judge/` - judge rows, flattened tables, `model_scores.csv`, `model_decisions.md`
 - `output/fuse_replay/` - replay-only fusion audits
 
@@ -263,7 +288,7 @@ The judge is an offline review aid. It writes aggregate model usefulness and tim
 ## Tests
 
 ```bash
-uv run --group dev pytest -q
+uv run --group dev python -m pytest -q
 ```
 
 ## License

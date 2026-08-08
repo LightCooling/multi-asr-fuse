@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 
 from openai import OpenAI
 
+import artifact_metadata
 import benchmark_stt as stt
 import fuse_pipeline
 
@@ -30,6 +32,19 @@ DEFAULT_BATCH_FUSE_SYSTEM_PROMPT = (
     "Do not reveal analysis or explain any decision. Return only the final transcript split into "
     "natural paragraphs, with no Markdown, lists, commentary, source labels, or XML tags."
 )
+DEFAULT_BATCH_FUSE_PROMPT_SHA256 = hashlib.sha256(
+    json.dumps(
+        {
+            "system_prompt": DEFAULT_BATCH_FUSE_SYSTEM_PROMPT,
+            "source_model_profiles": fuse_pipeline.SOURCE_MODEL_PROFILES,
+            "unknown_source_model_profile": fuse_pipeline.UNKNOWN_SOURCE_MODEL_PROFILE,
+            "user_prompt_format": "batch_input_context_v1",
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -45,6 +60,11 @@ class ChunkSpec:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument(
         "--data-dir",
         type=Path,
@@ -211,7 +231,12 @@ def prepare_chunks(
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            stamped = artifact_metadata.stamp_pipeline_row(row)
+            if path.name.startswith("fused_"):
+                stamped["fuse_prompt_version"] = artifact_metadata.FUSE_PROMPT_VERSION
+                stamped["fuse_prompt_sha256"] = DEFAULT_BATCH_FUSE_PROMPT_SHA256
+                stamped["fuse_prompt_customized"] = False
+            handle.write(json.dumps(stamped, ensure_ascii=False) + "\n")
 
 
 def write_chunk_review_table(
@@ -421,6 +446,12 @@ def write_summary(
     lines = [
         "# Chunk Batch + Fuse Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        *(
+            [f"- Fuse prompt version: {artifact_metadata.FUSE_PROMPT_VERSION}"]
+            if fused_rows
+            else []
+        ),
         f"- Chunk results: {len(chunk_rows)}",
         f"- Stitched model transcripts: {len(stitched_rows)}",
         f"- Fused chunk results: {len(fused_rows)}",
@@ -611,6 +642,20 @@ def main() -> int:
             stitched_rows,
             fused_rows,
             fused_stitched_rows,
+        )
+        artifact_metadata.write_run_metadata(
+            args.output_dir,
+            artifact_kind="chunk_batch_fuse",
+            include_fuse_prompt=bool(fused_rows),
+            extra={
+                "audio_count": len(audio_files),
+                "model_count": len(selected_models),
+                **(
+                    {"fuse_prompt_sha256": DEFAULT_BATCH_FUSE_PROMPT_SHA256}
+                    if fused_rows
+                    else {}
+                ),
+            },
         )
         print(f"Wrote outputs to {args.output_dir}", flush=True)
     return 0

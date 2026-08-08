@@ -103,8 +103,11 @@ def test_write_outputs_preserves_raw_and_normalized_text(tmp_path):
     ort.write_outputs(tmp_path, [row])
 
     saved = json.loads((tmp_path / "raw_results.jsonl").read_text(encoding="utf-8"))
+    metadata = json.loads((tmp_path / "run_metadata.json").read_text(encoding="utf-8"))
     assert saved["raw_text"] == "Привет,\nмир."
     assert saved["normalized_text"] == "Привет, мир."
+    assert saved["pipeline_version"] == "0.2.0"
+    assert metadata["artifact_kind"] == "openrouter_transcription"
     summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
     assert "openai/whisper-large-v3" in summary
     assert "Привет,\nмир." in summary

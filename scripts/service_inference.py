@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import gc
-import fuse_pipeline
 import hashlib
 import importlib.util
 import json
@@ -13,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import artifact_metadata
+import fuse_pipeline
 from ollama_client import (
     DEFAULT_OLLAMA_BASE_URL,
     OllamaClient,
@@ -118,6 +120,7 @@ class ServiceOptions:
     fuse_max_output_tokens: int
     fuse_debug: bool
     require_fuse: bool
+    keep_normalized_audio: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,6 +152,7 @@ class ServiceRunOutputs:
     model_runs: list[dict[str, Any]]
     result_rows: list[dict[str, Any]]
     fused_rows: list[dict[str, Any]]
+    normalized_audio_retained: bool = True
 
 
 SERVICE_MODEL_CONFIGS: dict[str, ServiceModelConfig] = {
@@ -331,6 +335,11 @@ def build_chunk_ranges(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
+    parser.add_argument(
         "--data-dir",
         type=Path,
         default=DATA_DIR,
@@ -430,6 +439,11 @@ def parse_args() -> argparse.Namespace:
         help="Recreate normalized WAV files even if cached artifacts already exist.",
     )
     parser.add_argument(
+        "--keep-normalized-audio",
+        action="store_true",
+        help="Persist normalized WAV intermediates under <output-dir>/normalized_audio instead of using temporary storage.",
+    )
+    parser.add_argument(
         "--ollama-base-url",
         default=env_value("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL),
         help="Native Ollama base URL for mandatory fusion when configured.",
@@ -519,6 +533,7 @@ def options_from_args(args: argparse.Namespace) -> ServiceOptions:
         fuse_max_output_tokens=max(1, int(args.fuse_max_output_tokens)),
         fuse_debug=args.fuse_debug,
         require_fuse=args.require_fuse,
+        keep_normalized_audio=args.keep_normalized_audio,
     )
 
 
@@ -596,11 +611,20 @@ def prepare_normalized_audio(
     return normalized_rows
 
 
-def normalized_audio_manifest(rows: list[NormalizedAudio]) -> list[dict[str, Any]]:
+def normalized_audio_manifest(
+    rows: list[NormalizedAudio],
+    *,
+    normalized_audio_retained: bool = True,
+) -> list[dict[str, Any]]:
     return [
         {
             "audio_file": path_to_record_string(row.source_audio),
-            "normalized_wav": path_to_record_string(row.normalized_wav),
+            "normalized_wav": (
+                path_to_record_string(row.normalized_wav)
+                if normalized_audio_retained
+                else None
+            ),
+            "normalized_audio_retained": normalized_audio_retained,
             "audio_duration_sec": row.duration_sec,
             "normalization_sec": row.normalization_sec,
         }
@@ -1613,13 +1637,18 @@ def failure_results_for_model(
     error_text: str,
     *,
     status: str,
+    normalized_audio_retained: bool,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for audio_row in audio_rows:
         rows.append(
             {
                 "audio_file": path_to_record_string(audio_row.source_audio),
-                "normalized_wav": path_to_record_string(audio_row.normalized_wav),
+                "normalized_wav": (
+                    path_to_record_string(audio_row.normalized_wav)
+                    if normalized_audio_retained
+                    else None
+                ),
                 "audio_duration_sec": audio_row.duration_sec,
                 "normalization_sec": audio_row.normalization_sec,
                 "model_key": config.key,
@@ -1679,6 +1708,7 @@ def run_model_sweep(
             audio_rows,
             error_text,
             status="unavailable",
+            normalized_audio_retained=options.keep_normalized_audio,
         )
     except Exception as exc:
         error_text = f"{type(exc).__name__}: {exc}"
@@ -1688,6 +1718,7 @@ def run_model_sweep(
             audio_rows,
             error_text,
             status="error",
+            normalized_audio_retained=options.keep_normalized_audio,
         )
     else:
         result_rows = []
@@ -1695,7 +1726,11 @@ def run_model_sweep(
             result_rows.append(
                 {
                     "audio_file": path_to_record_string(audio_row.source_audio),
-                    "normalized_wav": path_to_record_string(audio_row.normalized_wav),
+                    "normalized_wav": (
+                        path_to_record_string(audio_row.normalized_wav)
+                        if options.keep_normalized_audio
+                        else None
+                    ),
                     "audio_duration_sec": audio_row.duration_sec,
                     "normalization_sec": audio_row.normalization_sec,
                     "model_key": config.key,
@@ -1796,6 +1831,7 @@ def run_fuse_stage(
         fuse_keywords=options.fuse_keywords,
         fuse_max_output_tokens=options.fuse_max_output_tokens,
         fuse_debug=options.fuse_debug,
+        normalized_audio_retained=options.keep_normalized_audio,
     )
     try:
         fused_rows = fuse_pipeline.run_fuse_stage(fuse_audio_rows, result_rows, fuse_config)
@@ -1838,6 +1874,8 @@ def write_summary(
     model_runs: list[dict[str, Any]],
     result_rows: list[dict[str, Any]],
     fused_rows: list[dict[str, Any]],
+    *,
+    normalized_audio_retained: bool = True,
 ) -> None:
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in result_rows:
@@ -1847,7 +1885,14 @@ def write_summary(
     lines = [
         "# Service Inference Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        *(
+            [f"- Fuse prompt version: {artifact_metadata.FUSE_PROMPT_VERSION}"]
+            if fused_rows
+            else []
+        ),
         f"- Normalized audio files: {len(normalized_rows)}",
+        f"- Normalized audio retained: {normalized_audio_retained}",
         f"- Model runs: {len(model_runs)}",
         f"- Result rows: {len(result_rows)}",
         f"- Fuse rows: {len(fused_rows)}",
@@ -1950,17 +1995,46 @@ def write_summary(
 
 def write_service_outputs(output_dir: Path, outputs: ServiceRunOutputs) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
-    write_jsonl(output_dir / "normalized_manifest.jsonl", normalized_audio_manifest(outputs.normalized_rows))
-    write_jsonl(output_dir / "model_runs.jsonl", outputs.model_runs)
-    write_jsonl(output_dir / "raw_results.jsonl", outputs.result_rows)
-    if outputs.fused_rows:
-        write_jsonl(output_dir / "fused_results.jsonl", outputs.fused_rows)
+    normalized_manifest_rows = [
+        artifact_metadata.stamp_pipeline_row(row)
+        for row in normalized_audio_manifest(
+            outputs.normalized_rows,
+            normalized_audio_retained=outputs.normalized_audio_retained,
+        )
+    ]
+    model_runs = [artifact_metadata.stamp_pipeline_row(row) for row in outputs.model_runs]
+    result_rows = [artifact_metadata.stamp_pipeline_row(row) for row in outputs.result_rows]
+    fused_rows = [artifact_metadata.stamp_fuse_row(row) for row in outputs.fused_rows]
+
+    write_jsonl(output_dir / "normalized_manifest.jsonl", normalized_manifest_rows)
+    write_jsonl(output_dir / "model_runs.jsonl", model_runs)
+    write_jsonl(output_dir / "raw_results.jsonl", result_rows)
+    if fused_rows:
+        write_jsonl(output_dir / "fused_results.jsonl", fused_rows)
     write_summary(
         output_dir / "summary.md",
         outputs.normalized_rows,
-        outputs.model_runs,
-        outputs.result_rows,
-        outputs.fused_rows,
+        model_runs,
+        result_rows,
+        fused_rows,
+        normalized_audio_retained=outputs.normalized_audio_retained,
+    )
+    metadata_extra: dict[str, Any] = {
+        "normalized_audio_retained": outputs.normalized_audio_retained,
+        "audio_count": len(outputs.normalized_rows),
+        "model_run_count": len(outputs.model_runs),
+        "result_row_count": len(outputs.result_rows),
+        "fuse_row_count": len(outputs.fused_rows),
+    }
+    if fused_rows:
+        for key in ("fuse_prompt_sha256", "fuse_prompt_customized"):
+            if key in fused_rows[0]:
+                metadata_extra[key] = fused_rows[0][key]
+    artifact_metadata.write_run_metadata(
+        output_dir,
+        artifact_kind="service_run",
+        include_fuse_prompt=bool(fused_rows),
+        extra=metadata_extra,
     )
 
 
@@ -1980,34 +2054,45 @@ def run_service_pipeline(
             "Set ASR_FUSE_OLLAMA_MODEL or pass --ollama-model."
         )
 
-    normalized_rows = prepare_normalized_audio(
-        audio_files,
-        output_dir=options.output_dir,
-        sample_rate=options.sample_rate,
-        force=options.force_renormalize,
-    )
+    temporary_workspace: tempfile.TemporaryDirectory[str] | None = None
+    normalization_output_dir = options.output_dir
+    if not options.keep_normalized_audio:
+        temporary_workspace = tempfile.TemporaryDirectory(prefix="multi-asr-fuse-normalized-")
+        normalization_output_dir = Path(temporary_workspace.name)
 
-    model_runs: list[dict[str, Any]] = []
-    result_rows: list[dict[str, Any]] = []
-    for model_key in model_keys:
-        config = SERVICE_MODEL_CONFIGS[model_key]
-        model_run, model_results = run_model_sweep(
-            config,
-            normalized_rows,
-            options,
-            language=options.language,
+    try:
+        normalized_rows = prepare_normalized_audio(
+            audio_files,
+            output_dir=normalization_output_dir,
+            sample_rate=options.sample_rate,
+            force=options.force_renormalize or not options.keep_normalized_audio,
         )
-        model_runs.append(model_run)
-        result_rows.extend(model_results)
 
-    best_effort_global_cuda_cleanup()
-    fused_rows = run_fuse_stage(normalized_rows, result_rows, options)
-    return ServiceRunOutputs(
-        normalized_rows=normalized_rows,
-        model_runs=model_runs,
-        result_rows=result_rows,
-        fused_rows=fused_rows,
-    )
+        model_runs: list[dict[str, Any]] = []
+        result_rows: list[dict[str, Any]] = []
+        for model_key in model_keys:
+            config = SERVICE_MODEL_CONFIGS[model_key]
+            model_run, model_results = run_model_sweep(
+                config,
+                normalized_rows,
+                options,
+                language=options.language,
+            )
+            model_runs.append(model_run)
+            result_rows.extend(model_results)
+
+        best_effort_global_cuda_cleanup()
+        fused_rows = run_fuse_stage(normalized_rows, result_rows, options)
+        return ServiceRunOutputs(
+            normalized_rows=normalized_rows,
+            model_runs=model_runs,
+            result_rows=result_rows,
+            fused_rows=fused_rows,
+            normalized_audio_retained=options.keep_normalized_audio,
+        )
+    finally:
+        if temporary_workspace is not None:
+            temporary_workspace.cleanup()
 
 
 def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: ServiceOptions) -> None:
@@ -2015,6 +2100,7 @@ def print_dry_run_plan(audio_rows: list[Path], model_keys: list[str], options: S
     print(f"- output_dir: {options.output_dir}")
     print(f"- language: {options.language or 'auto'}")
     print(f"- sample_rate: {options.sample_rate}")
+    print(f"- keep_normalized_audio: {options.keep_normalized_audio}")
     print(f"- gemma_chunk_seconds: {options.gemma_chunk_seconds}")
     print(f"- gemma_chunk_batch_size: {options.gemma_chunk_batch_size}")
     print(f"- gemma_prompt_append_transcripts: {options.gemma_prompt_append_transcripts}")

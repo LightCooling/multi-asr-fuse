@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+import artifact_metadata
 import service_inference as svc
 from ollama_client import (
     DEFAULT_OLLAMA_BASE_URL,
@@ -23,6 +24,11 @@ DEFAULT_OUTPUT_DIR = svc.ROOT / "output" / "service_judge"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument(
         "--input-dir",
         type=Path,
@@ -78,7 +84,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
         for line in handle:
             stripped = line.strip()
             if stripped:
-                rows.append(json.loads(stripped))
+                rows.append(
+                    artifact_metadata.apply_legacy_defaults(
+                        json.loads(stripped),
+                        include_fuse_prompt=path.name == "fused_results.jsonl",
+                    )
+                )
     return rows
 
 
@@ -163,8 +174,14 @@ def evaluate_audio(
     transcript_rows: list[dict[str, Any]],
     fused_row: dict[str, Any],
 ) -> dict[str, Any]:
+    source_version_row = fused_row or (transcript_rows[0] if transcript_rows else {})
+    source_versions = {
+        "source_pipeline_version": artifact_metadata.resolve_pipeline_version(source_version_row),
+        "source_fuse_prompt_version": artifact_metadata.resolve_fuse_prompt_version(fused_row),
+    }
     if fused_row.get("status") != "ok" or not (fused_row.get("raw_text") or fused_row.get("normalized_text")):
         return {
+            **source_versions,
             "run_dir": str(run_dir),
             "audio_file": audio_file,
             "status": "error",
@@ -208,6 +225,7 @@ def evaluate_audio(
             parsed = json.loads(candidate)
     except OllamaRetryableError as exc:
         return {
+            **source_versions,
             "run_dir": str(run_dir),
             "audio_file": audio_file,
             "status": "error",
@@ -223,6 +241,7 @@ def evaluate_audio(
         }
     except OllamaPermanentError as exc:
         return {
+            **source_versions,
             "run_dir": str(run_dir),
             "audio_file": audio_file,
             "status": "error",
@@ -272,6 +291,7 @@ def evaluate_audio(
     }
 
     return {
+        **source_versions,
         "run_dir": str(run_dir),
         "audio_file": audio_file,
         "status": "ok",
@@ -291,7 +311,9 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.write(
+                json.dumps(artifact_metadata.stamp_pipeline_row(row), ensure_ascii=False) + "\n"
+            )
 
 
 def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -303,6 +325,9 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         }
     )
     fieldnames = [
+        "pipeline_version",
+        "source_pipeline_version",
+        "source_fuse_prompt_version",
         "run_dir",
         "audio_file",
         "status",
@@ -330,6 +355,9 @@ def write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
         writer.writeheader()
         for row in rows:
             record = {
+                "pipeline_version": artifact_metadata.PIPELINE_VERSION,
+                "source_pipeline_version": row.get("source_pipeline_version", ""),
+                "source_fuse_prompt_version": row.get("source_fuse_prompt_version", ""),
                 "run_dir": row["run_dir"],
                 "audio_file": row["audio_file"],
                 "status": row["status"],
@@ -357,6 +385,16 @@ def write_summary(path: Path, rows: list[dict[str, Any]]) -> None:
         row["best_contributor_model"] for row in ok_rows if row["best_contributor_model"]
     )
     fused_better_count = sum(bool(row["fused_beats_best_raw"]) for row in ok_rows)
+    source_pipeline_versions = sorted(
+        {str(row.get("source_pipeline_version")) for row in rows if row.get("source_pipeline_version")}
+    )
+    source_fuse_prompt_versions = sorted(
+        {
+            str(row.get("source_fuse_prompt_version"))
+            for row in rows
+            if row.get("source_fuse_prompt_version")
+        }
+    )
 
     usefulness_scores: dict[str, list[int]] = defaultdict(list)
     for row in ok_rows:
@@ -368,6 +406,9 @@ def write_summary(path: Path, rows: list[dict[str, Any]]) -> None:
     lines = [
         "# Service Judge Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        f"- Source pipeline versions: {', '.join(source_pipeline_versions) or 'unknown'}",
+        f"- Source fuse prompt versions: {', '.join(source_fuse_prompt_versions) or 'unknown'}",
         f"- Total evaluated audio files: {len(rows)}",
         f"- Successful judge results: {len(ok_rows)}",
         f"- Failed judge results: {len(rows) - len(ok_rows)}",
@@ -536,6 +577,8 @@ def write_model_decisions(path: Path, rows: list[dict[str, Any]]) -> None:
     lines = [
         "# Model Decision Hints",
         "",
+        f"Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        "",
         "These are offline judge hints, not automatic model-removal decisions.",
         "",
     ]
@@ -638,6 +681,29 @@ def main() -> int:
     write_model_scores_csv(args.output_dir / "model_scores.csv", model_score_rows)
     write_model_decisions(args.output_dir / "model_decisions.md", model_score_rows)
     write_summary(args.output_dir / "summary.md", all_results)
+    artifact_metadata.write_run_metadata(
+        args.output_dir,
+        artifact_kind="service_judge",
+        include_fuse_prompt=False,
+        extra={
+            "input_run_count": len(run_dirs),
+            "judge_result_count": len(all_results),
+            "source_pipeline_versions": sorted(
+                {
+                    str(row.get("source_pipeline_version", ""))
+                    for row in all_results
+                    if row.get("source_pipeline_version")
+                }
+            ),
+            "source_fuse_prompt_versions": sorted(
+                {
+                    str(row.get("source_fuse_prompt_version", ""))
+                    for row in all_results
+                    if row.get("source_fuse_prompt_version")
+                }
+            ),
+        },
+    )
     print(f"Wrote judge outputs to {args.output_dir}", flush=True)
     return 0
 

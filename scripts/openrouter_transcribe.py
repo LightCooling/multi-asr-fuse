@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import artifact_metadata
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT_DIR = ROOT / "output" / "openrouter"
@@ -75,6 +76,11 @@ def env_value(name: str, fallback_name: str | None = None, default: str = "") ->
 def parse_args() -> argparse.Namespace:
     aliases = ", ".join(f"{key}={value}" for key, value in sorted(MODEL_ALIASES.items()))
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument("audio_file", type=Path, help="Local audio file to upload.")
     parser.add_argument(
         "--models",
@@ -287,21 +293,23 @@ def format_cost(usage: Any) -> str:
 
 def write_outputs(output_dir: Path, rows: list[dict[str, Any]]) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
+    versioned_rows = [artifact_metadata.stamp_pipeline_row(row) for row in rows]
     jsonl_path = output_dir / "raw_results.jsonl"
     with jsonl_path.open("w", encoding="utf-8") as handle:
-        for row in rows:
+        for row in versioned_rows:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    first = rows[0]
+    first = versioned_rows[0]
     lines = [
         "# OpenRouter transcription comparison",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
         f"- Audio: `{Path(first['audio_file']).name}`",
         f"- Format: `{first['audio_format']}`",
         f"- Size: {first['audio_size_bytes']} bytes",
         "",
     ]
-    for row in rows:
+    for row in versioned_rows:
         lines.extend(
             [
                 f"## {row['model_key']}",
@@ -329,6 +337,12 @@ def write_outputs(output_dir: Path, rows: list[dict[str, Any]]) -> None:
     (output_dir / "summary.md").write_text(
         "\n".join(lines).rstrip() + "\n",
         encoding="utf-8",
+    )
+    artifact_metadata.write_run_metadata(
+        output_dir,
+        artifact_kind="openrouter_transcription",
+        include_fuse_prompt=False,
+        extra={"model_count": len(versioned_rows)},
     )
 
 

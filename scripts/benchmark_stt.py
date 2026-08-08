@@ -23,6 +23,7 @@ from urllib.parse import urlparse
 
 from openai import OpenAI
 
+import artifact_metadata
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -132,6 +133,11 @@ DEFAULT_MODELS: tuple[str, ...] = tuple(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument(
         "--data-dir",
         type=Path,
@@ -665,7 +671,9 @@ def run_model(config: ModelConfig, audio_files: list[Path], args: argparse.Names
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+            handle.write(
+                json.dumps(artifact_metadata.stamp_pipeline_row(row), ensure_ascii=False) + "\n"
+            )
 
 
 def write_review_table(path: Path, rows: list[dict[str, Any]], audio_files: list[Path], selected_models: list[str]) -> None:
@@ -691,6 +699,7 @@ def write_summary(path: Path, rows: list[dict[str, Any]], selected_models: list[
     lines = [
         "# Benchmark Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
         f"- Models: {', '.join(selected_models)}",
         f"- Total results: {len(rows)}",
         "",
@@ -753,6 +762,12 @@ def main() -> int:
     write_jsonl(args.output_dir / "raw_results.jsonl", all_results)
     write_review_table(args.output_dir / "review_table.csv", all_results, audio_files, selected_models)
     write_summary(args.output_dir / "summary.md", all_results, selected_models)
+    artifact_metadata.write_run_metadata(
+        args.output_dir,
+        artifact_kind="benchmark",
+        include_fuse_prompt=False,
+        extra={"audio_count": len(audio_files), "model_count": len(selected_models)},
+    )
     print(f"Wrote outputs to {args.output_dir}", flush=True)
     return 0
 

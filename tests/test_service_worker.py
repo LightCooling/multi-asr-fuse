@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sqlite3
 from pathlib import Path
 
@@ -297,3 +298,105 @@ def test_note_writer_replaces_legacy_and_current_blocks(tmp_path):
     assert "Полная версия." not in second_text
     assert "Исправленная полная версия." in second_text
     assert second_text.count("multi-asr-fuse-entry") == 2
+    assert second_text.count("multi-asr-fuse-version") == 1
+    assert "pipeline=0.2.0; fuse-prompt=0.2.0" in second_text
+
+
+def test_initialize_db_migrates_legacy_jobs_to_010_defaults(tmp_path):
+    connection = service_worker.connect_db(tmp_path / "legacy.sqlite3")
+    connection.executescript(
+        """
+        CREATE TABLE jobs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_path TEXT NOT NULL,
+            source_filename TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            discovered_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            status TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT NOT NULL DEFAULT '',
+            output_dir TEXT NOT NULL DEFAULT '',
+            note_path TEXT NOT NULL DEFAULT '',
+            UNIQUE(source_path, content_hash)
+        );
+        INSERT INTO jobs (
+            source_path, source_filename, content_hash, discovered_at, updated_at, status
+        ) VALUES ('/audio/legacy.ogg', 'legacy.ogg', 'abc', 'old', 'old', 'completed');
+        """
+    )
+
+    service_worker.initialize_db(connection)
+
+    row = connection.execute("SELECT * FROM jobs").fetchone()
+    assert row["pipeline_version"] == "0.1.0"
+    assert row["fuse_prompt_version"] == "0.1.0"
+
+
+def test_successful_batch_is_folded_into_self_contained_job(tmp_path, monkeypatch):
+    source_audio = tmp_path / "data" / "20260420_133000.ogg"
+    source_audio.parent.mkdir(parents=True, exist_ok=True)
+    source_audio.write_bytes(b"complete")
+
+    connection = service_worker.connect_db(tmp_path / "queue.sqlite3")
+    service_worker.initialize_db(connection)
+    job = insert_job(connection, source_audio)
+    args = make_worker_args(tmp_path, keep_batch_artifacts=False)
+    observed_batch_dirs: list[Path] = []
+
+    def fake_run_worker_pipeline(source_paths, model_keys, worker_args, batch_output_dir):
+        del model_keys, worker_args
+        assert source_paths == [source_audio]
+        observed_batch_dirs.append(batch_output_dir)
+        debug_path = batch_output_dir / "fuse_debug" / "source.json"
+        debug_path.parent.mkdir(parents=True, exist_ok=True)
+        debug_path.write_text('{"artifact_kind":"fuse_debug"}\n', encoding="utf-8")
+        return svc.ServiceRunOutputs(
+            normalized_rows=[],
+            model_runs=[{"model_key": "whisper", "audio_count": 1}],
+            result_rows=[],
+            fused_rows=[
+                {
+                    "pipeline_version": "0.2.0",
+                    "fuse_prompt_version": "0.2.0",
+                    "fuse_prompt_sha256": "a" * 64,
+                    "fuse_prompt_customized": False,
+                    "audio_file": str(source_audio),
+                    "status": "ok",
+                    "retryable": False,
+                    "error": "",
+                    "raw_text": "Готовая расшифровка.",
+                    "normalized_text": "Готовая расшифровка.",
+                    "debug_artifact": str(debug_path),
+                }
+            ],
+            normalized_audio_retained=False,
+        )
+
+    def fake_write_service_outputs(output_dir, outputs):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "fused_results.jsonl").write_text(
+            json.dumps(outputs.fused_rows[0], ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(service_worker, "run_worker_pipeline", fake_run_worker_pipeline)
+    monkeypatch.setattr(service_worker.svc, "write_service_outputs", fake_write_service_outputs)
+
+    service_worker.process_job_batch(connection, [job], args)
+
+    refreshed = connection.execute("SELECT * FROM jobs WHERE id = ?", (job["id"],)).fetchone()
+    job_output_dir = Path(refreshed["output_dir"])
+    copied_debug = job_output_dir / "fuse_debug" / "source.json"
+    run_metadata = json.loads((job_output_dir / "run_metadata.json").read_text(encoding="utf-8"))
+    note_text = Path(refreshed["note_path"]).read_text(encoding="utf-8")
+
+    assert refreshed["status"] == "completed"
+    assert refreshed["pipeline_version"] == "0.2.0"
+    assert refreshed["fuse_prompt_version"] == "0.2.0"
+    assert copied_debug.exists()
+    assert run_metadata["artifact_kind"] == "worker_job"
+    assert run_metadata["fuse_prompt_sha256"] == "a" * 64
+    assert "pipeline=0.2.0; fuse-prompt=0.2.0" in note_text
+    assert len(observed_batch_dirs) == 1
+    assert not observed_batch_dirs[0].exists()

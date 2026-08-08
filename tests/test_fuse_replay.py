@@ -102,6 +102,12 @@ def read_json(path: Path) -> dict:
 
 
 def test_replay_cli_supports_legacy_debug_artifact(tmp_path, monkeypatch):
+    parsed_source = fuse_replay.parse_replay_input(
+        FIXTURE_DIR / "legacy_debug_synthetic_a.json"
+    )
+    assert parsed_source["source_pipeline_version"] == "0.1.0"
+    assert parsed_source["source_fuse_prompt_version"] == "0.1.0"
+
     monkeypatch.setattr(
         fp,
         "build_ollama_client",
@@ -125,10 +131,17 @@ def test_replay_cli_supports_legacy_debug_artifact(tmp_path, monkeypatch):
     assert fused_rows[0]["status"] == "ok"
     assert fused_rows[0]["normalized_text"] == "Итог из legacy replay."
     assert fused_rows[0]["classification_reason"] == "success"
+    assert fused_rows[0]["pipeline_version"] == "0.2.0"
+    assert fused_rows[0]["fuse_prompt_version"] == "0.2.0"
+    assert fused_rows[0]["normalized_wav"] is None
     debug_path = Path(fused_rows[0]["debug_artifact"])
     debug_payload = json.loads(debug_path.read_text(encoding="utf-8"))
     assert debug_payload["attempts"][0]["variant"] == "baseline_final_block"
     assert debug_payload["final"]["response_shape"] == "content_final_block"
+    run_metadata = read_json(tmp_path / "legacy" / "run_metadata.json")
+    assert run_metadata["artifact_kind"] == "fuse_replay"
+    assert run_metadata["source_pipeline_version"] == "0.1.0"
+    assert run_metadata["source_fuse_prompt_version"] == "0.1.0"
     assert not (tmp_path / "legacy" / "replay_runs.jsonl").exists()
 
 
@@ -182,6 +195,8 @@ def test_replay_cli_applies_generation_and_prompt_overrides(tmp_path, monkeypatc
     assert debug_payload["prompt_config"]["final_only_recovery_append_chars"] == len(
         recovery_append
     )
+    assert debug_payload["fuse_prompt_customized"] is True
+    assert debug_payload["prompt_config"]["customized"] is True
     system_content = debug_payload["attempts"][0]["request"]["messages"][0]["content"]
     assert system_content.startswith(f"{system_prompt}\n\nSOURCE-MODEL PROFILES FOR THIS REQUEST")
     assert debug_payload["attempts"][0]["request"]["options"] == {
@@ -196,6 +211,9 @@ def test_replay_cli_applies_generation_and_prompt_overrides(tmp_path, monkeypatc
     assert replay_input["replay_config"]["ollama_temperature"] == 0.3
     assert replay_input["replay_config"]["ollama_top_p"] == 0.95
     assert replay_input["replay_config"]["ollama_top_k"] == 64
+    assert replay_input["pipeline_version"] == "0.2.0"
+    assert replay_input["source_pipeline_version"] == "0.1.0"
+    assert replay_input["replay_config"]["fuse_prompt_customized"] is True
 
 
 def test_parse_replay_input_prefers_first_attempt_timeout_over_legacy_top_level_timeout():

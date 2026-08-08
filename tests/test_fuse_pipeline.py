@@ -414,12 +414,24 @@ def test_run_fuse_stage_records_generation_overrides_in_debug_payload(tmp_path, 
         ollama_top_k=64,
         fuse_debug=True,
         fuse_max_output_tokens=2048,
+        normalized_audio_retained=False,
     )
 
     row = fp.run_fuse_stage([sample_audio_row()], sample_result_rows(), config)[0]
 
     assert row["status"] == "ok"
+    assert row["pipeline_version"] == "0.2.0"
+    assert row["fuse_prompt_version"] == "0.2.0"
+    assert row["model_id"] == "gemma4:26b"
+    assert row["model_backend"] == "ollama"
+    assert len(row["fuse_prompt_sha256"]) == 64
+    assert row["fuse_prompt_customized"] is False
+    assert row["normalized_wav"] is None
     debug_payload = debug_payload_for(row)
+    assert debug_payload["pipeline_version"] == "0.2.0"
+    assert debug_payload["fuse_prompt_version"] == "0.2.0"
+    assert debug_payload["normalized_wav"] is None
+    assert debug_payload["prompt_config"]["sha256"] == row["fuse_prompt_sha256"]
     assert debug_payload["client_config"]["think"] == "low"
     assert debug_payload["client_config"]["temperature"] == 1.0
     assert debug_payload["client_config"]["top_p"] == 0.95
@@ -436,6 +448,27 @@ def test_run_fuse_stage_records_generation_overrides_in_debug_payload(tmp_path, 
         "top_k": 64,
     }
     assert debug_payload["attempts"][0]["request"]["think"] == "low"
+
+
+def test_custom_fuse_prompt_keeps_revision_and_changes_fingerprint(tmp_path):
+    default_metadata = fp.build_fuse_prompt_metadata(
+        fp.FusePipelineConfig(output_dir=tmp_path, language="ru")
+    )
+    custom_metadata = fp.build_fuse_prompt_metadata(
+        fp.FusePipelineConfig(
+            output_dir=tmp_path,
+            language="ru",
+            fuse_system_prompt="Custom prompt",
+        )
+    )
+
+    assert custom_metadata["fuse_prompt_version"] == "0.2.0"
+    assert custom_metadata["fuse_prompt_customized"] is True
+    assert custom_metadata["fuse_prompt_sha256"] != default_metadata["fuse_prompt_sha256"]
+    assert (
+        default_metadata["fuse_prompt_sha256"]
+        == "1c63ce1617119b10df7ba6b3762f9aaaf7d58cbc775a83d772206a30c85b55f8"
+    )
 
 
 def test_run_fuse_stage_transport_retry_uses_long_timeout_same_cap(tmp_path, monkeypatch):

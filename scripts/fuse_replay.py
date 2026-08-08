@@ -13,6 +13,7 @@ from glob import glob, has_magic
 from pathlib import Path
 from typing import Any
 
+import artifact_metadata
 import fuse_pipeline
 import service_inference as svc
 from ollama_client import DEFAULT_OLLAMA_BASE_URL
@@ -171,6 +172,8 @@ def parse_replay_input(path: Path) -> dict[str, Any]:
             "source_final": source_final,
             "source_artifact_kind": str(payload.get("artifact_kind", "") or ""),
             "source_artifact_version": int(payload.get("artifact_version", 0) or 0),
+            "source_pipeline_version": artifact_metadata.resolve_pipeline_version(payload),
+            "source_fuse_prompt_version": artifact_metadata.resolve_fuse_prompt_version(payload),
         }
 
     request = payload.get("request")
@@ -231,6 +234,8 @@ def parse_replay_input(path: Path) -> dict[str, Any]:
         "source_final": source_final,
         "source_artifact_kind": str(payload.get("artifact_kind", "") or ""),
         "source_artifact_version": int(payload.get("artifact_version", 0) or 0),
+        "source_pipeline_version": artifact_metadata.resolve_pipeline_version(payload),
+        "source_fuse_prompt_version": artifact_metadata.resolve_fuse_prompt_version(payload),
     }
 
 
@@ -256,6 +261,11 @@ def read_optional_text_file(path_value: str | None) -> str | None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {artifact_metadata.PIPELINE_VERSION}",
+    )
     parser.add_argument(
         "--input",
         action="append",
@@ -559,6 +569,10 @@ def write_replay_summary(
     lines = [
         "# Fuse Replay Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        f"- Fuse prompt version: {artifact_metadata.FUSE_PROMPT_VERSION}",
+        f"- Source pipeline version: {replay_input['source_pipeline_version']}",
+        f"- Source fuse prompt version: {replay_input['source_fuse_prompt_version']}",
         f"- Replay source: {fuse_pipeline.path_to_record_string(replay_source)}",
         f"- Input: {replay_input['audio_file']}",
         f"- Source transcripts: {', '.join(row['model_key'] for row in replay_input['transcript_rows'])}",
@@ -655,6 +669,8 @@ def write_batch_summary(output_dir: Path, run_rows: list[dict[str, Any]]) -> Non
     lines = [
         "# Fuse Replay Batch Summary",
         "",
+        f"- Pipeline version: {artifact_metadata.PIPELINE_VERSION}",
+        f"- Fuse prompt version: {artifact_metadata.FUSE_PROMPT_VERSION}",
         f"- Inputs: {len(run_rows)}",
         f"- Ok: {ok_count}",
         f"- Errors: {error_count}",
@@ -776,6 +792,10 @@ def build_run_row(
     source_final = replay_input.get("source_final", {})
     comparison_changed_fields = build_comparison_changed_fields(source_final, fused_row)
     return {
+        "pipeline_version": artifact_metadata.PIPELINE_VERSION,
+        "fuse_prompt_version": artifact_metadata.FUSE_PROMPT_VERSION,
+        "source_pipeline_version": replay_input["source_pipeline_version"],
+        "source_fuse_prompt_version": replay_input["source_fuse_prompt_version"],
         "input_path": fuse_pipeline.path_to_record_string(input_path),
         "output_dir": fuse_pipeline.path_to_record_string(output_dir),
         "audio_file": replay_input["audio_file"],
@@ -821,9 +841,8 @@ def run_single_replay(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     audio_file = replay_input["audio_file"]
-    normalized_wav = replay_input["normalized_wav"] or str(
-        output_dir / "normalized_audio" / f"{fuse_pipeline.build_audio_slug(Path(audio_file))}.wav"
-    )
+    source_normalized_wav = str(replay_input["normalized_wav"] or "").strip()
+    normalized_wav = source_normalized_wav or audio_file
     audio_row = fuse_pipeline.FuseAudioRecord(
         source_audio=Path(audio_file),
         normalized_wav=Path(normalized_wav),
@@ -878,21 +897,34 @@ def run_single_replay(
         fuse_final_only_recovery_append=(
             recovery_append_override or fuse_pipeline.FINAL_ONLY_RECOVERY_APPEND
         ),
+        normalized_audio_retained=False,
     )
 
-    result_rows = list(replay_input["transcript_rows"])
+    result_rows = [
+        {
+            **artifact_metadata.stamp_pipeline_row(row),
+            "source_pipeline_version": replay_input["source_pipeline_version"],
+        }
+        for row in replay_input["transcript_rows"]
+    ]
+    prompt_metadata = fuse_pipeline.build_fuse_prompt_metadata(fuse_config)
     svc.write_jsonl(output_dir / "raw_results.jsonl", result_rows)
     (output_dir / "replay_input.json").write_text(
         json.dumps(
             {
+                "pipeline_version": artifact_metadata.PIPELINE_VERSION,
+                "fuse_prompt_version": artifact_metadata.FUSE_PROMPT_VERSION,
                 "replay_source": fuse_pipeline.path_to_record_string(input_path),
                 "audio_file": replay_input["audio_file"],
-                "normalized_wav": normalized_wav,
+                "normalized_wav": None,
+                "source_normalized_wav": source_normalized_wav or None,
                 "audio_duration_sec": replay_input.get("audio_duration_sec"),
                 "language": replay_input.get("language"),
                 "keywords": list(replay_input.get("keywords", ())),
                 "source_artifact_kind": replay_input.get("source_artifact_kind", ""),
                 "source_artifact_version": replay_input.get("source_artifact_version", 0),
+                "source_pipeline_version": replay_input["source_pipeline_version"],
+                "source_fuse_prompt_version": replay_input["source_fuse_prompt_version"],
                 "source_request_timeout_sec": replay_input.get("source_request_timeout_sec"),
                 "source_client_config": source_client_config,
                 "source_final": replay_input.get("source_final", {}),
@@ -910,6 +942,9 @@ def run_single_replay(
                     "fuse_max_output_tokens": fuse_config.fuse_max_output_tokens,
                     "system_prompt_chars": len(fuse_config.fuse_system_prompt),
                     "recovery_append_chars": len(fuse_config.fuse_final_only_recovery_append),
+                    "fuse_prompt_version": prompt_metadata["fuse_prompt_version"],
+                    "fuse_prompt_sha256": prompt_metadata["fuse_prompt_sha256"],
+                    "fuse_prompt_customized": prompt_metadata["fuse_prompt_customized"],
                 },
                 "transcript_rows": result_rows,
             },
@@ -929,6 +964,17 @@ def run_single_replay(
         replay_input=replay_input,
         run_row=run_row,
         fused_row=fused_row,
+    )
+    artifact_metadata.write_run_metadata(
+        output_dir,
+        artifact_kind="fuse_replay",
+        include_fuse_prompt=True,
+        extra={
+            "source_pipeline_version": replay_input["source_pipeline_version"],
+            "source_fuse_prompt_version": replay_input["source_fuse_prompt_version"],
+            "fuse_prompt_sha256": prompt_metadata["fuse_prompt_sha256"],
+            "fuse_prompt_customized": prompt_metadata["fuse_prompt_customized"],
+        },
     )
     return run_row
 
@@ -956,6 +1002,12 @@ def main(argv: list[str] | None = None) -> int:
 
     svc.write_jsonl(output_dir / "replay_runs.jsonl", run_rows)
     write_batch_summary(output_dir, run_rows)
+    artifact_metadata.write_run_metadata(
+        output_dir,
+        artifact_kind="fuse_replay_batch",
+        include_fuse_prompt=True,
+        extra={"replay_count": len(run_rows)},
+    )
     return 0
 
 
